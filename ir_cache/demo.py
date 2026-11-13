@@ -1,0 +1,78 @@
+"""A labeled fixture demo, deliberately independent of the real RISE backend."""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+from pathlib import Path
+
+from .documents import MemoryDocumentProvider
+from .models import HTTPTransport, ModelClient, ModelConfig
+from .service import IRCache
+from .store import CacheStore
+from .trace import Trace
+from .types import RAGAnswer
+
+
+DOCUMENTS = {"atlas_launch": "Project Atlas launched on 12 March 2025.",
+             "atlas_owner": "The owner of Project Atlas is Mei Chen."}
+
+
+class FixtureRAG:
+    """A fixed fixture answer, not a substitute for a RISE experiment."""
+
+    def answer(self, question: str, *, trace: Trace) -> RAGAnswer:
+        trace.emit("fixture_rag", question=question)
+        return RAGAnswer("12 March 2025", ("atlas_launch",), {"total_tokens": 0, "backend": "fixture"})
+
+
+class DemoTransport:
+    """Deterministic fixture responses for an offline, dependency-free smoke test."""
+
+    def post(self, path: str, payload: dict) -> dict:
+        if "embedding" in path:
+            return {"model": "demo-embedding", "data": {"embedding": [1.0, 0.0]},
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1}}
+        messages = payload["messages"]
+        if not payload.get("tools"):
+            rows = json.loads(messages[-1]["content"])
+            kept = {}
+            for row in rows:
+                category = "owner" if "owner" in row["question"].lower() else "launch"
+                kept.setdefault(category, row["id"])
+            message = {"role": "assistant", "content": json.dumps(list(kept.values()))}
+        elif messages[-1]["role"] == "tool":
+            message = {"role": "assistant", "content": json.dumps({"answer": "12 March 2025", "evidence": ["atlas_launch"]})}
+        else:
+            page = json.loads(messages[-1]["content"])
+            ids = [row["id"] for row in page["questions"] if "owner" not in row["question"].lower()]
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "demo_read", "type": "function", "function": {
+                    "name": "read_evidence", "arguments": json.dumps({"question_ids": ids})}}]}
+        return {"model": "demo-chat", "choices": [{"message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+
+def run_demo(directory: str | Path, *, live: bool = False, api_key: str = "",
+             base_url: str = "http://127.0.0.1:18081") -> dict:
+    directory = Path(directory)
+    if (directory / "cache.sqlite3").exists():
+        raise ValueError("Use a new demo directory; query/compact commands support individual run recovery")
+    config = ModelConfig(base_url=base_url)
+    transport = HTTPTransport(base_url, api_key) if live else DemoTransport()
+    client = ModelClient(config, transport)
+    identity = {"model": config.embedding_model if live else "demo-embedding", "format": config.embedding_format}
+    store = CacheStore(directory / "cache.sqlite3", embedding_identity=identity, corpus_id="atlas-fixture-v1")
+    cache = IRCache(store, MemoryDocumentProvider(DOCUMENTS), client, run_directory=directory)
+    try:
+        cold = cache.query("When did Project Atlas launch?", FixtureRAG(), request_id="cold")
+        for entry_id, question in [("paraphrase_1", "What was the launch date of Project Atlas?"),
+                                   ("paraphrase_2", "On which date was Project Atlas launched?")]:
+            cache.put(question, "12 March 2025", ["atlas_launch"], 0, entry_id=entry_id, source="fixture")
+        cache.put("Who is the owner of Project Atlas?", "Mei Chen", ["atlas_owner"], 0,
+                  entry_id="owner", source="fixture")
+        hit = cache.query("Tell me the date on which Project Atlas launched.", FixtureRAG(), request_id="hit")
+        compacted = cache.compact(expand=True, run_id="compact")
+        return {"mode": "live_models_with_fixture_RAG" if live else "offline_fixture",
+                "cold_query": asdict(cold), "cache_query": asdict(hit), "compaction": asdict(compacted)}
+    finally:
+        store.close()

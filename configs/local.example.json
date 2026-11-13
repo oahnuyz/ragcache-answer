@@ -1,0 +1,18 @@
+{
+  "api_key_env": "IR_CACHE_API_KEY",
+  "models": {
+    "base_url": "http://127.0.0.1:18081",
+    "chat_model": "deepseek-v4-flash",
+    "embedding_model": "doubao-embedding-vision",
+    "temperature": 0.0,
+    "expected_chat_response_model": "deepseek-v4-flash-ga-260731",
+    "expected_embedding_response_model": "doubao-embedding-vision-251215",
+    "embedding_path": "/v1/embeddings",
+    "embedding_format": "multimodal"
+  },
+  "cache": {"max_candidates": 60, "page_size": 10, "similarity_threshold": null},
+  "manifest": "../examples/documents.jsonl",
+  "corpus_id": "atlas-fixture-v1",
+  "database": "../runs/local/cache.sqlite3",
+  "run_directory": "../runs/local"
+}
