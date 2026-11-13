@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ir_cache.documents import MemoryDocumentProvider
 from ir_cache.models import RetryExhausted
@@ -53,7 +54,7 @@ class CacheTests(unittest.TestCase):
         self.seed(2)
         transport = ScriptedTransport([
             completion(calls=[("read_evidence", {"question_ids": ["q00"]})]),
-            completion({"answer": "Known answer"}),
+            completion({"answer": "Known answer", "helpful_history_question_ids": []}),
         ])
         result = self.cache(transport).query("question", FakeRAG())
         self.assertEqual(result.source, "cache")
@@ -69,7 +70,7 @@ class CacheTests(unittest.TestCase):
         transport = ScriptedTransport([
             completion(calls=[("next_page", {})]),
             completion(calls=[("read_evidence", {"question_ids": ["q10"]})]),
-            completion({"answer": "Found on page two", "evidence": ["d10"]}),
+            completion({"answer": "Found on page two", "helpful_history_question_ids": [], "evidence": ["d10"]}),
         ])
         result = self.cache(transport).query("new question", FakeRAG())
         self.assertEqual(result.pages_viewed, 2)
@@ -104,8 +105,8 @@ class CacheTests(unittest.TestCase):
         transport = ScriptedTransport([
             completion(calls=[("next_page", {})]),
             completion(calls=[("read_evidence", {"question_ids": ["q10"]})]),
-            completion({"answer": "answer", "evidence": ["d0"]}),
-            completion({"answer": "answer", "evidence": ["d10"]}),
+            completion({"answer": "answer", "helpful_history_question_ids": [], "evidence": ["d0"]}),
+            completion({"answer": "answer", "helpful_history_question_ids": [], "evidence": ["d10"]}),
         ])
         result = self.cache(transport).query("new", FakeRAG())
         self.assertEqual(self.store.entries[result.cache_entry_id].evidence, ("d10",))
@@ -135,7 +136,7 @@ class CacheTests(unittest.TestCase):
         transport = ScriptedTransport([
             *[completion(calls=[("next_page", {})]) for _ in range(5)],
             completion(calls=[("read_evidence", {"question_ids": ["q50"]})]),
-            completion({"answer": "Found after fifty distractors", "evidence": ["d50"]}),
+            completion({"answer": "Found after fifty distractors", "helpful_history_question_ids": [], "evidence": ["d50"]}),
         ])
         rag = FakeRAG()
         result = self.cache(transport).query("new", rag)
@@ -165,7 +166,7 @@ class CacheTests(unittest.TestCase):
         transport = ScriptedTransport([
             completion(calls=[("read_evidence", {"question_ids": ["q00", "q01"]})]),
             completion(calls=[("read_evidence", {"question_ids": ["q02"]})]),
-            completion({"answer": "answer"}),
+            completion({"answer": "answer", "helpful_history_question_ids": []}),
         ])
         cache = self.cache(transport)
         cache.query("new", FakeRAG())
@@ -182,7 +183,7 @@ class CacheTests(unittest.TestCase):
         self.seed(1)
         transport = ScriptedTransport([
             completion(calls=[("read_evidence", {"question_ids": ["q00"]})]),
-            completion(raw="not JSON"), completion({"answer": "answer"}),
+            completion(raw="not JSON"), completion({"answer": "answer", "helpful_history_question_ids": []}),
         ])
         result = self.cache(transport).query("new", FakeRAG())
         self.assertEqual(transport.chats[1], transport.chats[2])
@@ -222,7 +223,7 @@ class CacheTests(unittest.TestCase):
         ])
         with self.assertRaises(KeyboardInterrupt):
             self.cache(transport).query("new", FakeRAG(), request_id="interrupted")
-        second = ScriptedTransport([completion({"answer": "answer"})])
+        second = ScriptedTransport([completion({"answer": "answer", "helpful_history_question_ids": []})])
         result = self.cache(second).query("new", FakeRAG(), request_id="interrupted")
         self.assertEqual(result.answer, "answer")
         self.assertEqual(self.docs.reads, [["d0"]])
@@ -237,3 +238,77 @@ class CacheTests(unittest.TestCase):
         cache.delete("fixed")
         self.assertFalse(cache.graph.nodes)
         self.assertFalse(self.store.entries)
+
+    def test_helpful_ids_require_actual_successful_reads_and_retry_same_round(self):
+        self.seed(2)
+        transport=ScriptedTransport([
+            completion(calls=[("read_evidence", {"question_ids":["q00"]})]),
+            completion({"answer":"valid answer"}),
+            completion({"answer":"valid answer","helpful_history_question_ids":["q01"]}),
+            completion({"answer":"valid answer","helpful_history_question_ids":["q00","q00"]}),
+            completion({"answer":"valid answer","helpful_history_question_ids":["q00"]})])
+        result=self.cache(transport).query("new",FakeRAG(),request_id="helpful")
+        self.assertEqual(result.source,"cache")
+        self.assertEqual(result.helpful_history_question_ids,("q00",))
+        self.assertEqual(self.docs.reads,[["d0"]])
+        self.assertTrue(all(p==transport.chats[1] for p in transport.chats[1:]))
+        stats=self.store.usage.snapshot(self.store.entries)
+        self.assertEqual(stats["counts"]["q00"]["historical"],2)
+        self.assertEqual(stats["counts"]["q01"]["historical"],1)
+        second=ScriptedTransport()
+        self.assertEqual(self.cache(second).query("new",FakeRAG(),request_id="helpful"),result)
+        self.assertFalse(second.requests)
+        self.assertEqual(stats,self.store.usage.snapshot(self.store.entries))
+
+    def test_bad_attribution_exhausts_three_retries_without_helpful_count(self):
+        self.seed(1)
+        transport=ScriptedTransport([completion(calls=[("read_evidence",{"question_ids":["q00"]})])]+
+                                    [completion({"answer":"valid answer"})]*4)
+        rag=FakeRAG();result=self.cache(transport).query("new",rag)
+        self.assertEqual(result.source,"rag");self.assertEqual(rag.calls,1)
+        self.assertEqual(len(transport.chats),5)
+        stats=self.store.usage.snapshot(self.store.entries)
+        self.assertEqual(stats["counts"]["q00"]["historical"],1)
+        self.assertEqual(len(stats["counts"]),2) # Only the real fallback admission.
+
+    def test_null_answer_must_not_contain_helpful_field(self):
+        self.seed(1)
+        transport=ScriptedTransport([completion({"answer":None,"helpful_history_question_ids":[]}),
+                                     completion({"answer":None})])
+        result=self.cache(transport).query("new",FakeRAG())
+        self.assertEqual(result.source,"rag");self.assertEqual(len(transport.chats),2)
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)["counts"]["q00"]["historical"],1)
+
+    def test_shared_document_does_not_implicitly_credit_unread_question(self):
+        self.seed(2,shared=True)
+        transport=ScriptedTransport([completion(calls=[("read_evidence",{"question_ids":["q00"]})]),
+            completion({"answer":"a","helpful_history_question_ids":["q01"]}),
+            completion(calls=[("read_evidence",{"question_ids":["q01"]})]),
+            completion({"answer":"a","helpful_history_question_ids":["q01"]})])
+        result=self.cache(transport).query("new",FakeRAG())
+        self.assertEqual(result.helpful_history_question_ids,("q01",))
+        self.assertEqual(self.docs.reads,[["d0"],[]])
+        counts=self.store.usage.snapshot(self.store.entries)["counts"]
+        self.assertEqual(counts["q00"]["historical"],1);self.assertEqual(counts["q01"]["historical"],2)
+
+    def test_resume_after_usage_transaction_does_not_double_count(self):
+        self.seed(1)
+        transport=ScriptedTransport([completion(calls=[("read_evidence",{"question_ids":["q00"]})]),
+                                    completion({"answer":"a","helpful_history_question_ids":["q00"]})])
+        original=self.store.usage.record_helpful
+        def record(*args):
+            original(*args)
+            raise KeyboardInterrupt()
+        with patch.object(self.store.usage,'record_helpful',record):
+            with self.assertRaises(KeyboardInterrupt):self.cache(transport).query("new",FakeRAG(),request_id="crash")
+        empty=ScriptedTransport()
+        self.cache(empty).query("new",FakeRAG(),request_id="crash")
+        self.assertFalse(empty.requests)
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)["counts"]["q00"]["historical"],2)
+
+    def test_incomplete_provider_response_never_marks_read_or_counts(self):
+        self.seed(1)
+        transport=ScriptedTransport([completion(calls=[("read_evidence",{"question_ids":["q00"]})])])
+        with patch.object(self.docs,'read_many',return_value=[]):
+            with self.assertRaisesRegex(ValueError,'every requested'):self.cache(transport).query("new",FakeRAG())
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)["counts"]["q00"]["historical"],1)

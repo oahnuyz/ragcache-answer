@@ -39,7 +39,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(trace.summary()["unknown_usage_requests"], 0)
 
     def test_missing_usage_is_reported_as_unknown(self):
-        response = completion({"answer": "a"})
+        response = completion({"answer": "a", "helpful_history_question_ids": []})
         response.pop("usage")
         transport = ScriptedTransport([response])
         trace = Trace()
@@ -48,7 +48,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(trace.summary()["unknown_usage_requests"], 1)
 
     def test_output_reasoning_tokens_are_not_double_counted(self):
-        response = completion({"answer": "a"})
+        response = completion({"answer": "a", "helpful_history_question_ids": []})
         response["usage"]["completion_tokens_details"] = {"reasoning_tokens": 1}
         transport = ScriptedTransport([response])
         trace = Trace()
@@ -65,9 +65,9 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(trace.events[0]["request"]["messages"], [{"role": "user", "content": "original"}])
 
     def test_malformed_completion_structure_retries_at_boundary(self):
-        transport = ScriptedTransport([{"choices": [None]}, completion({"answer": "a"})])
+        transport = ScriptedTransport([{"choices": [None]}, completion({"answer": "a", "helpful_history_question_ids": []})])
         _, result = transport.client().chat([], [], json_content, trace=Trace(), stage="cache_llm")
-        self.assertEqual(result, {"answer": "a"})
+        self.assertEqual(result, {"answer": "a", "helpful_history_question_ids": []})
         self.assertEqual(len(transport.chats), 2)
 
     def test_persistent_cache_rejects_changed_embedding_identity(self):

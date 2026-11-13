@@ -51,6 +51,7 @@ class CacheOutcome:
     answer: str | None
     evidence: tuple[str, ...]
     pages_viewed: int
+    helpful_history_question_ids: tuple[str, ...] = ()
 
 
 class CacheAgent:
@@ -64,7 +65,7 @@ class CacheAgent:
         if state is None:
             state = {
                 "question": question, "candidates": [asdict(e) for e in candidates],
-                "shown": 0, "pages": 0, "seen_documents": [], "messages": [],
+                "shown": 0, "pages": 0, "seen_documents": [], "read_question_ids": [], "messages": [],
                 "pending": [], "next_tool": 0,
             }
             if not candidates:
@@ -97,7 +98,7 @@ class CacheAgent:
             specs = [READ_TOOL] + ([NEXT_TOOL] if self._has_next(state) else [])
             message, decision = self.client.chat(
                 state["messages"], specs, lambda m: self._validate(m, state),
-                trace=trace, stage="cache_llm",
+                trace=trace, stage="cache_llm", retries=3,
             )
             state["messages"].append(message)
             if decision["kind"] == "tools":
@@ -109,10 +110,12 @@ class CacheAgent:
                 state.update(pending=[], next_tool=0)
                 trace.emit("automatic_next_page", page=state["pages"])
             else:
-                state["outcome"] = asdict(CacheOutcome(decision["answer"], tuple(decision["evidence"]), state["pages"]))
+                state["outcome"] = asdict(CacheOutcome(decision["answer"], tuple(decision["evidence"]), state["pages"],
+                                                       tuple(decision.get("helpful_history_question_ids", []))))
             trace.save("cache_state", state)
         outcome = state["outcome"]
-        return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"])
+        return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"],
+                            tuple(outcome.get("helpful_history_question_ids", [])))
 
     def _has_next(self, state: dict) -> bool:
         return state["shown"] < len(state["candidates"])
@@ -147,6 +150,8 @@ class CacheAgent:
             raise InvalidOutput("Expected an answer object")
         answer = data["answer"]
         if answer is None:
+            if "helpful_history_question_ids" in data:
+                raise InvalidOutput("Do not attribute helpful IDs to an unsuccessful answer")
             return {"kind": "final", "answer": None, "evidence": []}
         if not isinstance(answer, str) or not answer.strip():
             raise InvalidOutput("answer must be nonempty text or null")
@@ -154,7 +159,8 @@ class CacheAgent:
             raise InvalidOutput("Read supporting documents before answering")
         evidence = unique_ids(data.get("evidence", []), set(state["seen_documents"]),
                               allow_empty=state["pages"] < 2)
-        return {"kind": "final", "answer": answer, "evidence": evidence}
+        helpful = unique_ids(data.get("helpful_history_question_ids"), set(state["read_question_ids"]), allow_empty=True)
+        return {"kind": "final", "answer": answer, "evidence": evidence, "helpful_history_question_ids": helpful}
 
     def _read(self, state: dict, question_ids: list[str], trace: Trace) -> dict:
         lookup = {r["id"]: r for r in state["candidates"][:state["shown"]]}
@@ -167,8 +173,11 @@ class CacheAgent:
         fresh_ids = [doc_id for doc_id in related if doc_id not in seen]
         with trace.span("cache_document_read"):
             documents = self.documents.read_many(fresh_ids)
+        if len(documents) != len(fresh_ids) or {d.id for d in documents} != set(fresh_ids):
+            raise ValueError("Document provider did not return every requested document")
         # Commit only after all requested documents have been read successfully.
         state["seen_documents"] = sorted(seen | set(fresh_ids))
+        state["read_question_ids"] = sorted(set(state["read_question_ids"]) | set(question_ids))
         return {
             "documents": [{"id": d.id, "questions": related[d.id], "text": d.text} for d in documents],
             "already_read": [{"id": i, "questions": related[i]} for i in related if i in seen],

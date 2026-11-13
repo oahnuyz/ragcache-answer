@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from .adapters.reference import ReferenceBackend
 from .adapters.rise import RISEBackend, RISEConfig
 from .documents import FileDocumentProvider
 from .models import HTTPTransport, ModelClient, ModelConfig
@@ -38,4 +39,15 @@ def open_cache(config_path: str, *, require_key: bool = True):
         rise["repository"] = resolve(rise["repository"])
         rise["index_directory"] = resolve(rise["index_directory"])
         rag = RISEBackend(client, RISEConfig(**rise), documents)
+    if settings.get("baseline"):
+        baseline = settings["baseline"]
+        availability_error = None
+        try:
+            records = json.loads(Path(resolve(baseline["records"])).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            records, availability_error = {}, "baseline file missing"
+        except (json.JSONDecodeError, UnicodeError):
+            records, availability_error = {}, "incompatible baseline file: invalid JSON"
+        rag = ReferenceBackend(records, identity=baseline["identity"], fallback=rag, documents=documents,
+                               availability_error=availability_error)
     return cache, rag

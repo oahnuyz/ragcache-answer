@@ -28,8 +28,9 @@ def main() -> None:
     put.add_argument("--id")
     compact = commands.add_parser("compact")
     compact.add_argument("--mode", choices=("node", "one-hop"), default="one-hop")
-    compact.add_argument("--workers", type=int, default=4)
+    compact.add_argument("--workers", type=int, default=10)
     compact.add_argument("--run-id", help="Reuse to resume the same compaction")
+    compact.add_argument("--retry-failed", action="store_true", help="Explicitly grant failed tasks one new initial+3 retry window")
     commands.add_parser("stats")
     args = parser.parse_args()
     if args.command == "demo":
@@ -47,7 +48,7 @@ def main() -> None:
             elif args.command == "put":
                 result = asdict(cache.put(args.question, args.answer, args.evidence, args.rag_tokens, entry_id=args.id))
             elif args.command == "compact":
-                result = asdict(cache.compact(expand=args.mode == "one-hop", workers=args.workers, run_id=args.run_id))
+                result = asdict(cache.compact(expand=args.mode == "one-hop", workers=args.workers, run_id=args.run_id, retry_failed=args.retry_failed))
             else:
                 result = {"entries": len(cache.store.entries), "evidence_nodes": len(cache.graph.nodes),
                           "revision": cache.store.revision}

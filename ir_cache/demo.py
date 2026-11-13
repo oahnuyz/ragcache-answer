@@ -34,14 +34,17 @@ class DemoTransport:
                     "usage": {"prompt_tokens": 1, "total_tokens": 1}}
         messages = payload["messages"]
         if not payload.get("tools"):
-            rows = json.loads(messages[-1]["content"])
+            rows = json.loads(messages[-1]["content"])["questions"]
             kept = {}
             for row in rows:
                 category = "owner" if "owner" in row["question"].lower() else "launch"
-                kept.setdefault(category, row["id"])
-            message = {"role": "assistant", "content": json.dumps(list(kept.values()))}
+                kept.setdefault(category, []).append(row["id"])
+            message = {"role": "assistant", "content": json.dumps({"equivalent_groups": [g for g in kept.values() if len(g) > 1]})}
         elif messages[-1]["role"] == "tool":
-            message = {"role": "assistant", "content": json.dumps({"answer": "12 March 2025", "evidence": ["atlas_launch"]})}
+            read = json.loads(messages[-1]["content"])
+            ids = [q["id"] for d in read.get("documents", []) + read.get("already_read", [])
+                   for q in d.get("questions", [])]
+            message = {"role": "assistant", "content": json.dumps({"answer": "12 March 2025", "evidence": ["atlas_launch"], "helpful_history_question_ids": ids[:1]})}
         else:
             page = json.loads(messages[-1]["content"])
             ids = [row["id"] for row in page["questions"] if "owner" not in row["question"].lower()]

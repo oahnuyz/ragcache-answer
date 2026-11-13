@@ -23,6 +23,9 @@
 !/tests/test_scoring.py
 !/tests/test_reference.py
 
+/docs/*
+!/docs/edge_compaction.md
+!/docs/frequency_scheme3_alternative.md
 /configs/*
 !/configs/*.example.json
 /examples/*

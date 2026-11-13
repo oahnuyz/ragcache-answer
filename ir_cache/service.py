@@ -103,6 +103,7 @@ class IRCache:
         if state.get("result"):
             result = dict(state["result"])
             result["evidence"] = tuple(result["evidence"])
+            result["helpful_history_question_ids"] = tuple(result.get("helpful_history_question_ids", []))
             return QueryResult(**result)
         trace.emit("query_start", request_id=request_id, configuration=configuration)
         started = time.perf_counter()
@@ -111,7 +112,8 @@ class IRCache:
         finally:
             trace.emit("span", stage="query_wall", seconds=time.perf_counter() - started)
         result = QueryResult(state["answer"], state["source"], tuple(state["evidence"]),
-                             state["pages"], state.get("cache_entry_id"), trace.summary(), request_id)
+                             state["pages"], state.get("cache_entry_id"), trace.summary(), request_id,
+                             tuple(state.get("helpful_history_question_ids", [])), state.get("rag_metadata", {}))
         state["result"] = asdict(result)
         trace.save("query_state", state)
         return result
@@ -164,7 +166,8 @@ class IRCache:
         state["pages"] = outcome["pages_viewed"]
         if "answer" not in state:
             if outcome["answer"] is not None:
-                state.update(answer=outcome["answer"], evidence=outcome["evidence"], source="cache")
+                state.update(answer=outcome["answer"], evidence=outcome["evidence"], source="cache",
+                             helpful_history_question_ids=outcome.get("helpful_history_question_ids", []))
             else:
                 if not isinstance(result.answer, str) or not result.answer.strip():
                     raise ValueError("RAG must return a nonempty best-effort answer")
@@ -191,6 +194,11 @@ class IRCache:
                              trace=trace, _embedding=state["embedding"])
             state["cache_entry_id"] = entry.id
             trace.save("query_state", state)
+        if state["source"] == "cache":
+            helpful = state.get("helpful_history_question_ids", [])
+            recorded = self.store.usage.record_helpful(request_id, helpful)
+            if recorded:
+                trace.emit("helpful_usage", request_id=request_id, ids=helpful)
 
     def delete(self, entry_id: str) -> None:
         if entry_id not in self.store.entries:
@@ -202,7 +210,8 @@ class IRCache:
             self.graph.remove(entry_id)
         trace.emit("delete", entry_id=entry_id)
 
-    def compact(self, *, expand: bool = True, workers: int = 4,
-                run_id: str | None = None) -> CompactionResult:
+    def compact(self, *, expand: bool = True, workers: int = 10,
+                run_id: str | None = None, retry_failed: bool = False) -> CompactionResult:
         trace = self._trace("compactions", run_id or uuid4().hex)
-        return compact(self.store, self.graph, self.client, expand=expand, workers=workers, trace=trace)
+        return compact(self.store, self.graph, self.client, expand=expand, workers=workers, trace=trace,
+                       retry_failed=retry_failed)

@@ -69,10 +69,11 @@ class ModelClient:
         self.transport = transport
 
     def _request(self, path: str, payload: dict, validate: Callable[[dict], T],
-                 trace: Trace, stage: str) -> T:
+                 trace: Trace, stage: str, *, retries: int | None = None) -> T:
         """Retry the identical request; no history or tool state has changed yet."""
+        retries = self.config.retries if retries is None else retries
         last_error: Exception | None = None
-        for attempt in range(self.config.retries + 1):
+        for attempt in range(retries + 1):
             call_id = trace.start_request(stage, payload, self.config.base_url.rstrip("/") + path)
             start = time.perf_counter()
             try:
@@ -82,12 +83,15 @@ class ModelClient:
                 result = validate(response)
             except (InvalidOutput, json.JSONDecodeError, urllib.error.URLError,
                     TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    trace.emit("http_error", call_id=call_id, status=exc.code,
+                               body=exc.read().decode("utf-8", errors="replace"))
                 trace.emit("api_decision", call_id=call_id, accepted=False,
                            error=type(exc).__name__ + ": " + str(exc), seconds=time.perf_counter() - start)
                 if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
                     raise
                 last_error = exc
-                if attempt < self.config.retries:
+                if attempt < retries:
                     # Invalid outputs replay immediately. Transport failures back off.
                     delay = 0.0 if isinstance(exc, (InvalidOutput, json.JSONDecodeError)) else self.config.retry_delay_seconds * 2 ** attempt
                     trace.emit("retry", call_id=call_id, stage=stage, retry=attempt + 1, delay_seconds=delay)
@@ -96,10 +100,10 @@ class ModelClient:
                 continue
             trace.emit("api_decision", call_id=call_id, accepted=True)
             return result
-        raise RetryExhausted(f"{stage}: initial request and {self.config.retries} retries failed") from last_error
+        raise RetryExhausted(f"{stage}: initial request and {retries} retries failed") from last_error
 
     def chat(self, messages: list[dict], tools: list[dict], validate: Callable[[dict], T],
-             *, trace: Trace, stage: str) -> tuple[dict, T]:
+             *, trace: Trace, stage: str, retries: int | None = None) -> tuple[dict, T]:
         payload: dict[str, Any] = {
             "model": self.config.chat_model, "messages": messages,
             "temperature": self.config.temperature, "max_tokens": self.config.max_tokens,
@@ -107,28 +111,29 @@ class ModelClient:
         if tools:
             payload.update(tools=tools, tool_choice="auto")
 
-        def parse(response: dict) -> tuple[dict, T]:
-            if not isinstance(response, dict):
-                raise InvalidOutput("Completion response must be an object")
-            choices = response.get("choices")
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
-                raise InvalidOutput("Missing completion message")
-            expected = self.config.expected_chat_response_model
-            if expected is not None and response.get("model") != expected:
-                raise ValueError("Unexpected chat response model: " + str(response.get("model")))
-            choice = choices[0]
-            message = choice["message"]
-            if not tools and message.get("tool_calls"):
-                raise InvalidOutput("No tools were supplied for this request")
-            if choice.get("finish_reason") not in ("stop", "tool_calls"):
-                raise InvalidOutput("Incomplete completion: " + str(choice.get("finish_reason")))
-            # Preserve reasoning history; do not send response-only metadata back.
-            message = {k: v for k, v in message.items()
-                       if k in ("role", "content", "reasoning_content", "tool_calls") and v is not None}
-            message["role"] = "assistant"
-            return message, validate(message)
+        return self._request(self.config.chat_path, payload,
+                             lambda r: self.parse_chat(r, tools, validate), trace, stage, retries=retries)
 
-        return self._request(self.config.chat_path, payload, parse, trace, stage)
+    def parse_chat(self, response: dict, tools: list[dict], validate: Callable[[dict], T]) -> tuple[dict, T]:
+        if not isinstance(response, dict):
+            raise InvalidOutput("Completion response must be an object")
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+            raise InvalidOutput("Missing completion message")
+        expected = self.config.expected_chat_response_model
+        if expected is not None and response.get("model") != expected:
+            raise ValueError("Unexpected chat response model: " + str(response.get("model")))
+        choice = choices[0]
+        message = choice["message"]
+        if not tools and message.get("tool_calls"):
+            raise InvalidOutput("No tools were supplied for this request")
+        if choice.get("finish_reason") not in ("stop", "tool_calls"):
+            raise InvalidOutput("Incomplete completion: " + str(choice.get("finish_reason")))
+        # Preserve reasoning history; do not send response-only metadata back.
+        message = {k: v for k, v in message.items()
+                   if k in ("role", "content", "reasoning_content", "tool_calls") and v is not None}
+        message["role"] = "assistant"
+        return message, validate(message)
 
     def embed(self, text: str, *, trace: Trace, stage: str) -> tuple[list[float], str]:
         """Exactly one independent question per request, including multimodal APIs."""

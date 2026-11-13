@@ -36,6 +36,8 @@ class QueryResult:
     cache_entry_id: str | None
     metrics: dict[str, Any]
     request_id: str
+    helpful_history_question_ids: tuple[str, ...] = ()
+    rag_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class DocumentProvider(Protocol):

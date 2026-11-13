@@ -11,6 +11,7 @@ import struct
 from typing import Iterable
 
 from .types import CacheEntry
+from .usage import UsageLedger
 
 
 class CacheStore:
@@ -31,6 +32,7 @@ class CacheStore:
         self._bind("schema_version", 1)
         self._bind("embedding_identity", embedding_identity)
         self._bind("corpus_id", corpus_id)
+        self.usage = UsageLedger(self.db)
         self.entries: dict[str, CacheEntry] = {}
         self.vectors: dict[str, tuple[float, ...]] = {}
         for entry_id, record, packed in self.db.execute("SELECT id, record, vector FROM entries ORDER BY id"):
@@ -83,6 +85,7 @@ class CacheStore:
         with self.db:
             self.db.execute("INSERT INTO entries VALUES (?,?,?)",
                             (entry.id, json.dumps(asdict(entry), ensure_ascii=False), packed))
+            self.usage._append("admission:" + entry.id, [entry.id], "admission", {"entry_id": entry.id})
             self._bump_revision()
         self.entries[entry.id] = entry
         self.vectors[entry.id] = struct.unpack("<" + "f" * len(vector), packed)
@@ -93,14 +96,17 @@ class CacheStore:
         return row[0] if row else None
 
     def delete_many(self, entry_ids: Iterable[str], *, expected_revision: int | None = None,
-                    compaction_id: str | None = None) -> None:
+                    compaction_id: str | None = None, expected_usage_revision: int | None = None) -> None:
         ids = sorted(set(entry_ids))
         with self.db:
             # Acquire the writer lock before checking the snapshot revision.
             self.db.execute("BEGIN IMMEDIATE")
             if expected_revision is not None and self.revision != expected_revision:
                 raise RuntimeError("Cache changed during compaction; discard this compaction result")
+            if expected_usage_revision is not None and self.usage.revision != expected_usage_revision:
+                raise RuntimeError("Usage changed during compaction; discard this compaction result")
             self.db.executemany("DELETE FROM entries WHERE id=?", ((i,) for i in ids))
+            self.usage._purge(ids)
             if ids:
                 self._bump_revision()
             if compaction_id is not None:
