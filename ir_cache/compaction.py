@@ -58,18 +58,25 @@ def _fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _merged_classes(classes, unions):
+    """Build a projection without publishing it to subsequent requests."""
+    classes = [set(g) for g in classes]
+    for ids in unions:
+        members = set(ids)
+        if not members:
+            continue
+        matched = [g for g in classes if g.intersection(members)]
+        members.update(set().union(*matched))
+        classes = [g for g in classes if not g.intersection(members)] + [members]
+    return sorted(sorted(g) for g in classes)
+
+
 def _apply_update(state, update):
     """Replay a coordinator transition in its original order, without model calls."""
     for key, fields in update.get('tasks', {}).items():
         state['tasks'][key].update(fields)
     if update.get('unions'):
-        classes = [set(g) for g in state['classes']]
-        for ids in update['unions']:
-            members = set(ids)
-            matched = [g for g in classes if g.intersection(members)]
-            members.update(set().union(*matched))
-            classes = [g for g in classes if not g.intersection(members)] + [members]
-        state['classes'] = sorted(sorted(g) for g in classes)
+        state['classes'] = _merged_classes(state['classes'], update['unions'])
     state.update(update.get('fields', {}))
     state['journal_sequence'] = update['sequence']
 
@@ -278,7 +285,14 @@ class _Run:
         relevant = sorted({self._class_index[i] for i in allowed})
         if len(relevant) < 2 or (task['kind'] in ('edge', 'merge') and sum(bool(p) for p in parts) < 2):
             relevant = []
-        return parts, relevant
+        # On an edge each endpoint supplies its own proxy. A globally known
+        # class spanning both endpoints can have one local proxy in each part.
+        # If there is only one known class in total, no comparison is needed.
+        if task['kind'] == 'edge':
+            displays = [(g, j) for j, p in enumerate(parts) for g in relevant if p.intersection(g)]
+        else:
+            displays = [(g, None) for g in relevant]
+        return parts, displays
 
     def display_size(self, task):
         if 'snapshot' in task:
@@ -291,16 +305,18 @@ class _Run:
             return None
         active = self._active
         rows, mapping, partitions = [], {}, {}
-        for group in relevant:
+        for group, endpoint in relevant:
             members = set(group) & active
-            # A known class appears only once, including on an edge. Its other
-            # surviving members are hidden, never lost from the expansion map.
+            # Keep the full class for expansion/ranking, but never borrow an
+            # edge's displayed text from another endpoint or an outside node.
             ranked = rank_group(members, self.state['usage'])
-            proxy = ranked['ranked'][0]
+            eligible = members if endpoint is None else members & parts[endpoint]
+            proxy = next(i for i in ranked['ranked'] if i in eligible)
             idx = len(rows) + 1
             rows.append({'id': idx, 'question': self.store.entries[proxy].question})
             mapping[str(idx)] = {'proxy': proxy, 'members': sorted(members)}
-            partitions[str(idx)] = [j for j, p in enumerate(parts) if p.intersection(members)]
+            partitions[str(idx)] = ([endpoint] if endpoint is not None else
+                                    [j for j, p in enumerate(parts) if p.intersection(members)])
         if len(rows) < 2:
             return None
         cross = task['kind'] in ('edge', 'merge')
@@ -329,7 +345,15 @@ class _Run:
             unions.append(sorted(members))
             touched.update(members)
         affected = {self.owner[i] for g in self.state['classes'] if touched.intersection(g) for i in g}
-        self.update(tasks={key: {'status': 'done', 'equivalent_groups': groups}}, unions=unions)
+        fields = {'status': 'done', 'equivalent_groups': groups}
+        if task['kind'] == 'edge':
+            # Acceptance is durable, but it must not change any future input
+            # until all overlapping snapshot leases permit joint settlement.
+            fields.update(pending_unions=unions, result_applied=not unions)
+            self.update(tasks={key: fields})
+            affected = set()
+        else:
+            self.update(tasks={key: fields}, unions=unions)
         self.trace.emit('compact_task_accepted', task=key, groups=groups, replay=replay,
                         snapshot_fingerprint=task['snapshot']['fingerprint'])
         return affected
@@ -377,19 +401,66 @@ class _Run:
         leases = set().union(*(set(t['snapshot']['lease_nodes']) for t in tasks.values()
                              if 'snapshot' in t and t['status'] in ('pending', 'running', 'failed')))
         active = set(self.state['active'])
-        affected = set()
-        for group in self.state['classes']:
+        pending = {k: t['pending_unions'] for k, t in tasks.items() if t.get('pending_unions')}
+        projected = _merged_classes(self.state['classes'],
+                                    [g for groups in pending.values() for g in groups]) if pending else self.state['classes']
+        # Connect all overlapping staged results through the already committed
+        # classes. A blocked component stays entirely invisible; do not prune
+        # one of its subgroups while another overlapping result is waiting.
+        component = {i: j for j, g in enumerate(projected) for i in g}
+        result_components = {k: {component[i] for g in groups for i in g} for k, groups in pending.items()}
+        readers = {}
+        for key, components in result_components.items():
+            for j in components:
+                readers.setdefault(j, set()).add(key)
+        blocked = set()
+        for j, group in enumerate(projected):
+            nodes = {self.owner[i] for i in set(group) & active}
+            if not nodes <= completed or nodes.intersection(leases):
+                blocked.add(j)
+        # One response stays staged as a whole. Propagate a blocked component
+        # through overlapping pending responses, without declaring their
+        # separate semantic groups equivalent to each other.
+        waiting, visited = list(blocked), set()
+        while waiting:
+            for key in readers.get(waiting.pop(), ()):
+                if key in visited:
+                    continue
+                visited.add(key)
+                added = result_components[key] - blocked
+                blocked.update(added)
+                waiting.extend(added)
+        affected, deletions = set(), []
+        for j, group in enumerate(projected):
+            if j in blocked:
+                continue
             members = set(group) & active
-            nodes = {self.owner[i] for i in members}
-            if len(members) <= KEEP_COUNT or not nodes <= completed or nodes.intersection(leases):
+            if len(members) <= KEEP_COUNT:
                 continue
             ranking = rank_group(members, self.state['usage'])
             deleted = members - set(ranking['retained'])
             active.difference_update(deleted)
             affected.update(self.owner[i] for i in group)
-            self.trace.emit('compact_logical_delete', ranking=ranking, deleted=sorted(deleted))
+            deletions.append({'ranking': ranking, 'deleted': sorted(deleted)})
+        patches, applied = {}, []
+        for key, groups in pending.items():
+            if not result_components[key].intersection(blocked):
+                applied.extend(groups)
+                patches[key] = {'pending_unions': [], 'result_applied': True}
+        if applied:
+            touched = set().union(*(set(g) for g in applied))
+            affected.update(self.owner[i] for g in projected if touched.intersection(g) for i in g)
+        fields = {}
         if active != set(self.state['active']):
-            self.update(active=sorted(active), deleted=sorted(set(self.owner) - active))
+            fields = {'active': sorted(active), 'deleted': sorted(set(self.owner) - active)}
+        if patches or fields:
+            # One journal transition publishes classes, final retained members
+            # and applied receipts together. Replay cannot observe half of it.
+            self.update(tasks=patches, unions=applied, **fields)
+            if patches:
+                self.trace.emit('compact_results_applied', tasks=sorted(patches), unions=applied)
+            for deletion in deletions:
+                self.trace.emit('compact_logical_delete', **deletion)
         return affected
 
     def attempt(self, key):
@@ -478,8 +549,8 @@ class _Run:
                             affected.update(self.accept(key, groups))
                             completed.append(key)
                     affected.update(self.settle())
-                    # Existing ready work can change on a union, even when
-                    # deletion is postponed by overlapping request leases.
+                    # Staged edge results do not invalidate priorities. Only
+                    # applied merges/deletions may change future request inputs.
                     queue.invalidate(affected)
                     for key in completed:
                         queue.finish(key)
@@ -488,6 +559,8 @@ class _Run:
         self.settle()
         if any(t['status'] == 'failed' for t in tasks.values()):
             raise CompactionFailed('Compaction stopped with preserved snapshots; no physical deletion committed')
+        if any(t.get('pending_unions') for t in tasks.values()):
+            raise RuntimeError('Unsettled edge results prevent physical commit')
         if self.identity() != self.state['identity'] or self.store.usage.revision != self.state['usage']['revision']:
             raise ValueError('Cache or usage changed during compaction')
         self.save()  # Durable logical result precedes the atomic physical commit.
@@ -507,8 +580,9 @@ def compact(store: CacheStore, graph: LNG, client: ModelClient, *, expand: bool 
     if type(workers) is not int or workers < 1:
         raise ValueError('workers must be a positive integer')
     trace = trace or Trace()
-    configuration = {'algorithm': 'fixed_edges_v2', 'scheduler': 'dependency_heap_v1',
-                     'checkpoint': 'ordered_journal_v1', 'edge_evidence_delta': 1,
+    configuration = {'algorithm': 'fixed_edges_v3', 'scheduler': 'dependency_heap_v1',
+                     'checkpoint': 'ordered_journal_v2', 'edge_evidence_delta': 1,
+                     'edge_results': 'staged_until_safe_v1', 'edge_proxies': 'per_endpoint_v1',
                      'expand': expand, 'workers': workers,
                      'chunk_size': CHUNK_SIZE, 'keep': KEEP_COUNT, 'prompt': PROMPT_VERSION,
                      'model': asdict(client.config), 'implementation': implementation_signature()}

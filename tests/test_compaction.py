@@ -347,7 +347,7 @@ class CompactionTests(unittest.TestCase):
                     if t['kind'] == 'edge' and set(t['nodes']) ==
                     {self.graph.question_node[a], self.graph.question_node[b]})
 
-    def test_union_updates_pending_edge_even_when_conflict_defers_deletion(self):
+    def test_conflicting_result_does_not_change_ready_input_until_settled(self):
         for q,e in [('a1',['a']),('a2',['a']),('a3',['a']),('b',['a','b']),
                     ('c1',['a','c']),('c2',['a','c']),('d',['a','b','d']),
                     ('e1',['z']),('e2',['z']),('f1',['z','f']),('f2',['z','f'])]: self.add(q,e)
@@ -358,16 +358,247 @@ class CompactionTests(unittest.TestCase):
             task.update(status='running', snapshot=run.snapshot(task))
         queue = _ReadyQueue(run)
         self.assertEqual(run.display_size(run.state['tasks'][ac]), 5)
+        original_input = run.snapshot(run.state['tasks'][ac])
+        original_classes = json.loads(json.dumps(run.state['classes']))
+        original_version = queue.versions[ac]
         mapping = run.state['tasks'][ab]['snapshot']['mapping']
         ids = [int(i) for i,v in mapping.items() if v['proxy'] in ('a1','a2','a3','b')]
         affected = run.accept(ab, [ids])
         self.assertFalse(run.settle())  # B-D still leases the shared class.
         self.assertEqual(len(run.state['active']), 11)
         queue.invalidate(affected)
+        self.assertFalse(affected)
+        self.assertEqual(run.state['classes'], original_classes)
+        self.assertEqual(run.snapshot(run.state['tasks'][ac]), original_input)
+        self.assertEqual(queue.versions[ac], original_version)
+        self.assertFalse(run.state['tasks'][ab]['result_applied'])
+        self.assertTrue(run.state['tasks'][ab]['pending_unions'])
+        run.accept(bd, [])
+        queue.invalidate(run.settle())
+        self.assertTrue(run.state['tasks'][ab]['result_applied'])
+        self.assertFalse(run.state['tasks'][ab]['pending_unions'])
         self.assertEqual(run.display_size(run.state['tasks'][ac]), 3)
         self.assertEqual(queue.pop(), self.edge_key(run, 'e1', 'f1'))  # Four beats the updated three.
         self.assertEqual(queue.pop(), ac)
         self.assertEqual(len(run.snapshot(run.state['tasks'][ac])['mapping']), 3)
+
+    def start_edge(self, run, a, b):
+        key = self.edge_key(run, a, b)
+        task = run.state['tasks'][key]
+        task.update(status='running', snapshot=run.snapshot(task))
+        return key
+
+    def accept_all(self, run, key):
+        return run.accept(key, [[int(i) for i in run.state['tasks'][key]['snapshot']['mapping']]])
+
+    def test_overlapping_staged_results_settle_as_one_full_group(self):
+        for prefix, evidence in [('a',['a']), ('b',['a','b']), ('c',['a','b','c'])]:
+            for j in range(2): self.add(prefix + str(j), evidence)
+        run = self.ready_run()
+        run.update(unions=[[p+'0',p+'1'] for p in 'abc'])
+        ab = self.start_edge(run, 'a0', 'b0')
+        bc = self.start_edge(run, 'b0', 'c0')
+        original = json.loads(json.dumps(run.state['classes']))
+        self.accept_all(run, ab)
+        self.assertFalse(run.settle())
+        self.assertEqual(run.state['classes'], original)
+        self.accept_all(run, bc)
+        self.assertTrue(run.settle())
+        self.assertEqual(run.state['classes'], [['a0','a1','b0','b1','c0','c1']])
+        self.assertEqual(run.state['active'], ['a0','a1'])
+        deleted = [e for e in run.trace.events if e['event'] == 'compact_logical_delete']
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(len(deleted[0]['ranking']['members']), 6)
+        self.assertTrue(all(run.state['tasks'][k]['result_applied'] for k in (ab, bc)))
+        # Merges, logical deletion and pending receipts share one replay record.
+        applied = [e for e in run.trace.events if e['event'] == 'compact_state_update'][-1]
+        self.assertEqual(set(applied['tasks']), {ab, bc})
+        self.assertEqual(applied['fields']['active'], ['a0','a1'])
+        self.assertEqual(len(applied['unions']), 2)
+
+    def test_blocked_component_does_not_block_independent_staged_result(self):
+        for q,e in [('a',['a']),('b',['a','b']),('c',['a','b','c']),
+                    ('x',['x']),('y',['x','y'])]: self.add(q,e)
+        run = self.ready_run()
+        ab = self.start_edge(run, 'a', 'b')
+        self.start_edge(run, 'b', 'c')
+        xy = self.start_edge(run, 'x', 'y')
+        self.accept_all(run, ab)
+        self.accept_all(run, xy)
+        affected = run.settle()
+        self.assertEqual(affected, {self.graph.question_node[i] for i in ('x','y')})
+        self.assertEqual(run.state['classes'], [['a'],['b'],['c'],['x','y']])
+        self.assertFalse(run.state['tasks'][ab]['result_applied'])
+        self.assertTrue(run.state['tasks'][xy]['result_applied'])
+
+    def test_response_with_multiple_groups_is_staged_whole_without_merging_unrelated_groups(self):
+        for q,e in [('a1',['a']),('a2',['a']),('b1',['a','b']),('b2',['a','b']),
+                    ('x',['a','x']),('y',['a','x','y'])]: self.add(q,e)
+        run = self.ready_run()
+        ab = self.start_edge(run, 'a1', 'b1')
+        ax = self.start_edge(run, 'a1', 'x')
+        blocker = self.start_edge(run, 'x', 'y')
+        # The staged A-X result connects only the first A-B group to the
+        # unfinished X-Y request. The second A-B group must also stay staged.
+        ax_ids = {v['proxy']: int(i) for i,v in run.state['tasks'][ax]['snapshot']['mapping'].items()}
+        run.accept(ax, [[ax_ids['a1'],ax_ids['x']]])
+        mapping = run.state['tasks'][ab]['snapshot']['mapping']
+        by_proxy = {v['proxy']: int(i) for i,v in mapping.items()}
+        run.accept(ab, [[by_proxy['a1'],by_proxy['b1']], [by_proxy['a2'],by_proxy['b2']]])
+        before = json.loads(json.dumps(run.state['classes']))
+        self.assertFalse(run.settle())
+        self.assertEqual(run.state['classes'], before)
+        self.assertFalse(run.state['tasks'][ab]['result_applied'])
+        run.accept(blocker, [])
+        self.assertTrue(run.settle())
+        self.assertIn(['a1','b1','x'], run.state['classes'])
+        self.assertIn(['a2','b2'], run.state['classes'])
+        self.assertTrue(run.state['tasks'][ab]['result_applied'])
+
+    def test_edge_proxy_is_local_even_when_global_best_lives_outside(self):
+        for q,e in [('a',['a']),('b1',['a','b']),('b2',['a','b']),('c',['a','b','c'])]: self.add(q,e)
+        for j in range(4): self.store.usage.record_helpful('best'+str(j), ['a'])
+        for j in range(2): self.store.usage.record_helpful('local'+str(j), ['b2'])
+        run = self.ready_run()
+        run.update(unions=[['a','b1','b2']])
+        bc = self.edge_key(run, 'b1', 'c')
+        snap = run.snapshot(run.state['tasks'][bc])
+        proxies = {v['proxy'] for v in snap['mapping'].values()}
+        self.assertEqual(proxies, {'b2','c'})
+        for i, value in snap['mapping'].items():
+            self.assertEqual(len(snap['partitions'][i]), 1)
+            part = snap['partitions'][i][0]
+            self.assertIn(value['proxy'], run.state['tasks'][bc]['parts'][part])
+        b_row = next(v for v in snap['mapping'].values() if v['proxy'] == 'b2')
+        self.assertEqual(b_row['members'], ['a','b1','b2'])
+        # Hidden members retain conflict protection without leaking their text.
+        self.assertIn(self.graph.question_node['a'], snap['lease_nodes'])
+        payload = json.loads(snap['messages'][-1]['content'])
+        self.assertEqual({r['question'] for r in payload['questions']}, {'Question b2','Question c'})
+
+    def test_chain_never_sends_previous_endpoint_text_on_next_edge(self):
+        for q,e in [('a1',['a']),('a2',['a']),('a3',['a']),
+                    ('b',['a','b']),('c',['a','b','c'])]: self.add(q,e)
+        for j in range(3): self.store.usage.record_helpful('boost'+str(j), ['a1'])
+        inputs = []
+        def handler(payload):
+            data = json.loads(payload['messages'][-1]['content'])
+            inputs.append(data)
+            ids = {r['question']: r['id'] for r in data['questions']}
+            if 'partitions' in data and 'Question a1' in ids:
+                return groups([[ids['Question a1'],ids['Question b']]])
+            return groups()
+        trace = Trace(self.root/'trace')
+        result = compact(self.store,self.graph,ScriptedTransport(handler=handler).client(),workers=1,trace=trace)
+        self.assertEqual([len(d['questions']) for d in inputs], [3,4,2])
+        self.assertEqual({r['question'] for r in inputs[-1]['questions']}, {'Question b','Question c'})
+        self.assertEqual(result.after, 5)
+        state = trace.load('compact_state')
+        for task in state['tasks'].values():
+            if task['kind'] == 'edge' and 'snapshot' in task:
+                snap = task['snapshot']
+                for i, value in snap['mapping'].items():
+                    part = snap['partitions'][i][0]
+                    self.assertIn(value['proxy'], task['parts'][part])
+
+    def test_shared_class_has_one_local_proxy_per_endpoint_and_exact_priority(self):
+        for q,e in [('a1',['a']),('a2',['a']),('b',['a','b']),
+                    ('x1',['x']),('x2',['x']),('y',['x','y'])]: self.add(q,e)
+        run = self.ready_run()
+        run.update(unions=[['a1','b']])
+        ab = self.edge_key(run, 'a1', 'b')
+        task = run.state['tasks'][ab]
+        snap = run.snapshot(task)
+        self.assertEqual(run.display_size(task), 3)  # Two at A and one at B.
+        self.assertEqual({v['proxy'] for v in snap['mapping'].values()}, {'a1','a2','b'})
+        for i, value in snap['mapping'].items():
+            self.assertEqual(len(snap['partitions'][i]), 1)
+            self.assertIn(value['proxy'], task['parts'][snap['partitions'][i][0]])
+        queue = _ReadyQueue(run)
+        self.assertEqual(-next(v[0] for v in queue.heap if v[1] == ab), 3)
+        run.update(unions=[['a1','a2']])
+        # All local representatives now mean the same known group: no call.
+        self.assertEqual(run.display_size(task), 0)
+        self.assertIsNone(run.snapshot(task))
+
+    def test_staged_result_survives_failed_neighbor_and_is_not_requested_again(self):
+        for q,e in [('a',['a']),('b',['a','b']),('c',['a','b','c'])]: self.add(q,e)
+        barrier = Barrier(2)
+        lock = Lock()
+        counts = {}
+        def handler(payload):
+            names = tuple(sorted(r['question'] for r in json.loads(payload['messages'][-1]['content'])['questions']))
+            with lock:
+                counts[names] = counts.get(names, 0) + 1
+                count = counts[names]
+            if count == 1: barrier.wait(timeout=3)
+            return all_same(payload) if 'Question a' in names else completion([])
+        trace = Trace(self.root/'trace')
+        first = ScriptedTransport(handler=handler)
+        with self.assertRaises(CompactionFailed):
+            compact(self.store,self.graph,first.client(),workers=2,trace=trace)
+        state = trace.load('compact_state')
+        self.assertEqual(state['classes'], [['a'],['b'],['c']])
+        self.assertEqual(state['active'], ['a','b','c'])
+        self.assertTrue(any(t.get('pending_unions') for t in state['tasks'].values()))
+        self.assertEqual(sorted(counts.values()), [1,4])
+        resumed = ScriptedTransport(handler=all_same)
+        result = compact(self.store,self.graph,resumed.client(),workers=2,
+                         trace=Trace(self.root/'trace'),retry_failed=True)
+        self.assertEqual(len(resumed.chats), 1)
+        self.assertEqual(result.after, 2)
+        self.assertFalse(any(t.get('pending_unions') for t in Trace(self.root/'trace').load('compact_state')['tasks'].values()))
+
+    def test_journal_restores_unapplied_edge_result_without_repeating_request(self):
+        for q,e in [('a',['a']),('b',['a','b']),('c',['a','b','c'])]: self.add(q,e)
+        original_save, original_settle = _Run.save, _Run.settle
+        saved = []
+        def save(run):
+            if saved: raise KeyboardInterrupt('latest full checkpoint unavailable')
+            saved.append(True)
+            return original_save(run)
+        def settle(run):
+            if any(t.get('pending_unions') for t in run.state['tasks'].values()):
+                raise KeyboardInterrupt('accepted result not yet applied')
+            return original_settle(run)
+        first = ScriptedTransport(handler=all_same)
+        with patch.object(_Run,'save',save), patch.object(_Run,'settle',settle):
+            with self.assertRaises(KeyboardInterrupt):
+                compact(self.store,self.graph,first.client(),workers=1,trace=Trace(self.root/'trace'))
+        self.assertEqual(len(first.chats), 1)
+        self.assertEqual(Trace(self.root/'trace').load('compact_state')['journal_sequence'], 0)
+        resumed = ScriptedTransport(handler=all_same)
+        result = compact(self.store,self.graph,resumed.client(),workers=1,trace=Trace(self.root/'trace'))
+        self.assertEqual(len(resumed.chats), 1)
+        self.assertNotEqual(first.chats[0], resumed.chats[0])
+        self.assertEqual(result.after, 2)
+        self.assertEqual(result.metrics['known_total_tokens'], 14)
+
+    def test_journal_restores_joint_settlement_before_database_commit(self):
+        for q,e in [('a',['a']),('b',['a','b']),('c',['a','b','c'])]: self.add(q,e)
+        original_save, original_emit = _Run.save, Trace.emit
+        saved, barrier = [], Barrier(2)
+        def save(run):
+            if saved: raise KeyboardInterrupt('latest full checkpoint unavailable')
+            saved.append(True)
+            return original_save(run)
+        def emit(trace, event, **fields):
+            original_emit(trace, event, **fields)
+            if event == 'compact_results_applied': raise KeyboardInterrupt('after atomic logical settlement')
+        def handler(payload):
+            barrier.wait(timeout=3)
+            return all_same(payload)
+        first = ScriptedTransport(handler=handler)
+        with patch.object(_Run,'save',save), patch.object(Trace,'emit',emit):
+            with self.assertRaises(KeyboardInterrupt):
+                compact(self.store,self.graph,first.client(),workers=2,trace=Trace(self.root/'trace'))
+        self.assertEqual(len(first.chats), 2)
+        self.assertEqual(len(self.store.entries), 3)
+        resumed = ScriptedTransport()
+        result = compact(self.store,self.graph,resumed.client(),workers=2,trace=Trace(self.root/'trace'))
+        self.assertFalse(resumed.requests)
+        self.assertEqual(result.after, 2)
+        self.assertEqual(result.metrics['known_total_tokens'], 14)
 
     def test_partial_endpoint_deletion_reorders_queue_and_refreshes_proxy(self):
         for q,e in [('a1',['a']),('a2',['a']),('a3',['a']),('b1',['a','b']),('b2',['a','b']),
