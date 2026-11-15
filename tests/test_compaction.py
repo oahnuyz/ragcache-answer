@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from ir_cache.compaction import compact, CompactionFailed, validate_groups
+from ir_cache.compaction import compact, CompactionFailed, validate_groups, _Run, _ReadyQueue
 from ir_cache.lng import LNG
 from ir_cache.models import InvalidOutput
 from ir_cache.store import CacheStore
@@ -283,6 +283,175 @@ class CompactionTests(unittest.TestCase):
             compact(self.store,self.graph,ScriptedTransport(handler=handler).client())
         self.assertEqual(len(self.store.entries),3)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM entries').fetchone()[0],4)
+
+    def test_edge_filter_preserves_internal_tasks_and_records_reason(self):
+        for q, e in [('a', ['a']), ('b', ['a','b']),
+                     ('c1', ['a','b','c','d']), ('c2', ['a','b','c','d'])]:
+            self.add(q, e)
+        transport = ScriptedTransport(handler=lambda _: groups())
+        trace = Trace(self.root / 'trace')
+        result = compact(self.store, self.graph, transport.client(), trace=trace)
+        tasks = trace.load('compact_state')['tasks']
+        filtered = [t for t in tasks.values() if t.get('skip_reason') == 'evidence_count_delta_not_one']
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]['evidence_count_delta'], 2)
+        self.assertNotIn('snapshot', filtered[0])
+        # The size-4 evidence node still receives its own internal comparison.
+        self.assertEqual(result.llm_batches, 2)
+        self.assertEqual(sum('partitions' in json.loads(p['messages'][-1]['content'])
+                             for p in transport.chats), 1)
+
+    def test_real_scale_initial_skips_do_not_save_or_build_request_per_task(self):
+        for i in range(1944):
+            self.add('single' + str(i), ['doc' + str(i)])
+        for i in range(3):
+            self.add('multi' + str(i), ['multi'])
+        trace = Trace(self.root / 'trace')
+        saves, snapshots = [], []
+        original_save, original_snapshot = Trace.save, _Run.snapshot
+        def save(t, name, value):
+            if name == 'compact_state': saves.append(value['journal_sequence'])
+            return original_save(t, name, value)
+        def snapshot(run, task):
+            snapshots.append(task['kind'])
+            return original_snapshot(run, task)
+        def handler(payload):
+            self.assertEqual(len(saves), 1)
+            self.assertEqual(sum(e['event'] == 'compact_task_skipped' for e in trace.events), 1944)
+            return groups()
+        with patch.object(Trace, 'save', save), patch.object(_Run, 'snapshot', snapshot):
+            compact(self.store, self.graph, ScriptedTransport(handler=handler).client(), trace=trace)
+        self.assertLessEqual(len(saves), 4)
+        self.assertEqual(snapshots, ['node'])
+
+    def test_priority_counts_displayed_proxies_not_original_members(self):
+        for i in range(8): self.add('a' + str(i), ['a'])
+        self.add('endpoint', ['a','b'])
+        for i in range(3): self.add('z' + str(i), ['z'])
+        sizes = []
+        def handler(payload):
+            data = json.loads(payload['messages'][-1]['content'])
+            sizes.append(len(data['questions']))
+            return all_same(payload) if len(data['questions']) == 8 else groups()
+        compact(self.store, self.graph, ScriptedTransport(handler=handler).client(), workers=1)
+        self.assertEqual(sizes, [8, 3, 2])
+
+    def ready_run(self):
+        run = _Run(self.store, self.graph, ScriptedTransport().client(), Trace(), {'expand': True}, None)
+        for task in run.state['tasks'].values():
+            if task['kind'] != 'edge': task['status'] = 'done'
+        return run
+
+    def edge_key(self, run, a, b):
+        return next(k for k, t in run.state['tasks'].items()
+                    if t['kind'] == 'edge' and set(t['nodes']) ==
+                    {self.graph.question_node[a], self.graph.question_node[b]})
+
+    def test_union_updates_pending_edge_even_when_conflict_defers_deletion(self):
+        for q,e in [('a1',['a']),('a2',['a']),('a3',['a']),('b',['a','b']),
+                    ('c1',['a','c']),('c2',['a','c']),('d',['a','b','d']),
+                    ('e1',['z']),('e2',['z']),('f1',['z','f']),('f2',['z','f'])]: self.add(q,e)
+        run = self.ready_run()
+        ab, ac, bd = (self.edge_key(run, *pair) for pair in [('a1','b'),('a1','c1'),('b','d')])
+        for key in (ab, bd):
+            task = run.state['tasks'][key]
+            task.update(status='running', snapshot=run.snapshot(task))
+        queue = _ReadyQueue(run)
+        self.assertEqual(run.display_size(run.state['tasks'][ac]), 5)
+        mapping = run.state['tasks'][ab]['snapshot']['mapping']
+        ids = [int(i) for i,v in mapping.items() if v['proxy'] in ('a1','a2','a3','b')]
+        affected = run.accept(ab, [ids])
+        self.assertFalse(run.settle())  # B-D still leases the shared class.
+        self.assertEqual(len(run.state['active']), 11)
+        queue.invalidate(affected)
+        self.assertEqual(run.display_size(run.state['tasks'][ac]), 3)
+        self.assertEqual(queue.pop(), self.edge_key(run, 'e1', 'f1'))  # Four beats the updated three.
+        self.assertEqual(queue.pop(), ac)
+        self.assertEqual(len(run.snapshot(run.state['tasks'][ac])['mapping']), 3)
+
+    def test_partial_endpoint_deletion_reorders_queue_and_refreshes_proxy(self):
+        for q,e in [('a1',['a']),('a2',['a']),('a3',['a']),('b1',['a','b']),('b2',['a','b']),
+                    ('c1',['a','c']),('c2',['a','c'])]: self.add(q,e)
+        for j in range(4): self.store.usage.record_helpful('boost'+str(j), ['b1','b2'])
+        run = self.ready_run()
+        run.update(unions=[['a1','b1','b2']])
+        ac = self.edge_key(run, 'a1', 'c1')
+        queue = _ReadyQueue(run)
+        self.assertEqual(run.display_size(run.state['tasks'][ac]), 5)
+        affected = run.settle()
+        self.assertEqual(set(run.state['active']) & {'a1','a2','a3'}, {'a2','a3'})
+        queue.invalidate(affected)
+        self.assertEqual(run.display_size(run.state['tasks'][ac]), 4)
+        self.assertEqual(queue.pop(), ac)
+        members = {i for v in run.snapshot(run.state['tasks'][ac])['mapping'].values() for i in v['members']}
+        self.assertNotIn('a1', members)
+        self.assertNotIn('b1', members)  # The deleted A member no longer exposes this class.
+
+    def test_same_size_hidden_member_change_is_reflected_at_dispatch(self):
+        for q,e in [('a1',['a']),('a2',['a']),('c',['a','c'])]: self.add(q,e)
+        run = self.ready_run()
+        run.update(unions=[['a1','a2']])
+        ac = self.edge_key(run, 'a1', 'c')
+        queue = _ReadyQueue(run)
+        self.assertEqual(run.display_size(run.state['tasks'][ac]), 2)
+        # Hidden members change without changing display size. The request's
+        # expansion map must still be made at dispatch, not when enqueued.
+        run.update(active=['a1','c'], deleted=['a2'])
+        queue.invalidate({self.graph.question_node['a1']})
+        self.assertEqual(queue.pop(), ac)
+        snap = run.snapshot(run.state['tasks'][ac])
+        self.assertEqual(len(snap['mapping']), 2)
+        self.assertEqual({i for v in snap['mapping'].values() for i in v['members']}, {'a1','c'})
+
+    def test_journal_restores_success_without_latest_full_checkpoint(self):
+        for prefix in 'ab':
+            for j in range(3): self.add(prefix + str(j), [prefix])
+        original_emit, original_save = Trace.emit, _Run.save
+        saved = []
+        def save(run):
+            if saved: raise KeyboardInterrupt('checkpoint unavailable after initial save')
+            saved.append(True)
+            return original_save(run)
+        def emit(trace, event, **fields):
+            original_emit(trace, event, **fields)
+            if event == 'compact_task_accepted': raise KeyboardInterrupt('after durable transition')
+        first = ScriptedTransport(handler=all_same)
+        with patch.object(Trace, 'emit', emit), patch.object(_Run, 'save', save):
+            with self.assertRaises(KeyboardInterrupt):
+                compact(self.store, self.graph, first.client(), workers=1, trace=Trace(self.root/'trace'))
+        self.assertEqual(len(first.chats), 1)
+        self.assertEqual(Trace(self.root/'trace').load('compact_state')['journal_sequence'], 0)
+        resumed = ScriptedTransport(handler=all_same)
+        result = compact(self.store, self.graph, resumed.client(), workers=1, trace=Trace(self.root/'trace'))
+        self.assertEqual(len(resumed.chats), 1)
+        self.assertEqual(result.after, 4)
+        self.assertEqual(result.metrics['known_total_tokens'], 14)
+
+    def test_journal_restores_retry_budget_without_latest_checkpoint(self):
+        for q in ('a','b','c'): self.add(q,['a'])
+        original_save = _Run.save
+        saved = []
+        def save(run):
+            if saved: raise KeyboardInterrupt('checkpoint unavailable')
+            saved.append(True)
+            return original_save(run)
+        transport = ScriptedTransport([completion([])] * 4)
+        with patch.object(_Run, 'save', save), self.assertRaises(KeyboardInterrupt):
+            compact(self.store, self.graph, transport.client(), trace=Trace(self.root/'trace'))
+        empty = ScriptedTransport()
+        with self.assertRaises(CompactionFailed):
+            compact(self.store, self.graph, empty.client(), trace=Trace(self.root/'trace'))
+        self.assertFalse(empty.requests)
+        self.assertEqual(len(transport.chats), 4)
+
+    def test_journal_sequence_gap_is_not_silently_recovered(self):
+        self.add('a', ['a'])
+        trace = Trace(self.root/'trace')
+        compact(self.store,self.graph,ScriptedTransport().client(),trace=trace)
+        state = trace.load('compact_state')
+        trace.emit('compact_state_update', run_id=state['run_id'], sequence=state['journal_sequence'] + 2)
+        with self.assertRaisesRegex(ValueError, 'sequence gap'):
+            compact(self.store,self.graph,ScriptedTransport().client(),trace=Trace(self.root/'trace'))
 
 
 class GroupValidationTests(unittest.TestCase):

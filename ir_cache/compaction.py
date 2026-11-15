@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 import hashlib
+import heapq
 import json
 import time
 from uuid import uuid4
@@ -57,6 +58,118 @@ def _fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _apply_update(state, update):
+    """Replay a coordinator transition in its original order, without model calls."""
+    for key, fields in update.get('tasks', {}).items():
+        state['tasks'][key].update(fields)
+    if update.get('unions'):
+        classes = [set(g) for g in state['classes']]
+        for ids in update['unions']:
+            members = set(ids)
+            matched = [g for g in classes if g.intersection(members)]
+            members.update(set().union(*matched))
+            classes = [g for g in classes if not g.intersection(members)] + [members]
+        state['classes'] = sorted(sorted(g) for g in classes)
+    state.update(update.get('fields', {}))
+    state['journal_sequence'] = update['sequence']
+
+
+def _restore_updates(state, events):
+    for event in events:
+        if event['event'] != 'compact_state_update':
+            continue
+        if event['run_id'] != state['run_id']:
+            raise ValueError('Compaction journal belongs to another run')
+        if event['sequence'] <= state['journal_sequence']:
+            continue
+        if event['sequence'] != state['journal_sequence'] + 1:
+            raise ValueError('Compaction journal has a sequence gap')
+        _apply_update(state, event)
+
+
+class _ReadyQueue:
+    """Dependency notifications and versioned, exact displayed-size priorities."""
+
+    def __init__(self, run):
+        self.run, self.tasks = run, run.state['tasks']
+        self.successors = {key: [] for key in self.tasks}
+        self.remaining, self.edge_readers = {}, {}
+        self.notified = {k for k, t in self.tasks.items() if t['status'] in ('done', 'skipped')}
+        self.ready, self.versions = set(), {}
+        self.heap, self.delayed = [], []
+        for key, task in self.tasks.items():
+            self.remaining[key] = sum(d not in self.notified for d in task['dependencies'])
+            for dep in task['dependencies']:
+                self.successors[dep].append(key)
+            if task['kind'] == 'edge':
+                for node in task['nodes']:
+                    self.edge_readers.setdefault(node, set()).add(key)
+        for key in self.tasks:
+            if not self.remaining[key]:
+                self.enqueue(key)
+
+    def enqueue(self, key):
+        if self.tasks[key]['status'] != 'pending' or self.remaining[key]:
+            return
+        self.ready.add(key)
+        self.refresh(key)
+
+    def refresh(self, key):
+        if key not in self.ready:
+            return
+        task = self.tasks[key]
+        version = self.versions[key] = self.versions.get(key, 0) + 1
+        if task['not_before'] > time.time():
+            heapq.heappush(self.delayed, (task['not_before'], key, version))
+            return
+        size = self.run.display_size(task)
+        if not size:
+            self.run.skip(key)
+            self.finish(key)
+        else:
+            heapq.heappush(self.heap, (-size, key, version))
+
+    def finish(self, key):
+        self.ready.discard(key)
+        if key in self.notified:
+            return
+        self.notified.add(key)
+        for child in self.successors[key]:
+            self.remaining[child] -= 1
+            if not self.remaining[child]:
+                self.enqueue(child)
+
+    def invalidate(self, nodes):
+        # A class can span more than the two input endpoints. Callers supply
+        # owners of every affected member, including hidden representatives.
+        affected = set().union(*(self.edge_readers.get(n, set()) for n in nodes))
+        for key in sorted(affected & self.ready):
+            if 'snapshot' not in self.tasks[key]:  # Retry inputs are immutable.
+                self.refresh(key)
+        if len(self.heap) > 2 * len(self.ready) + 64:
+            self.heap = [v for v in self.heap if self.valid(v[1], v[2])]
+            heapq.heapify(self.heap)
+
+    def valid(self, key, version):
+        return key in self.ready and self.versions[key] == version
+
+    def deadline(self):
+        while self.delayed and not self.valid(self.delayed[0][1], self.delayed[0][2]):
+            heapq.heappop(self.delayed)
+        return self.delayed[0][0] if self.delayed else None
+
+    def pop(self):
+        while self.deadline() is not None and self.deadline() <= time.time():
+            _, key, _ = heapq.heappop(self.delayed)
+            self.refresh(key)
+        while self.heap:
+            _, key, version = heapq.heappop(self.heap)
+            if self.valid(key, version):
+                self.ready.remove(key)
+                return key
+        return None
+
+
 class _Run:
     def __init__(self, store, graph, client, trace, config, state):
         self.store, self.graph, self.client, self.trace = store, graph, client, trace
@@ -78,18 +191,32 @@ class _Run:
                     tasks['node:' + n] = self.new_task('merge', [n], chunks, children)
             if config['expand']:
                 for a, b in edges:
-                    tasks[f'edge:{a}:{b}'] = self.new_task('edge', [a, b], [nodes[a], nodes[b]],
-                                                        ['node:' + a, 'node:' + b])
+                    task = self.new_task('edge', [a, b], [nodes[a], nodes[b]], ['node:' + a, 'node:' + b])
+                    task['evidence_count_delta'] = abs(len(graph.nodes[a].evidence) - len(graph.nodes[b].evidence))
+                    if task['evidence_count_delta'] != 1:
+                        task.update(status='skipped', skip_reason='evidence_count_delta_not_one')
+                    tasks[f'edge:{a}:{b}'] = task
+            # Deterministic no-request work is completed in memory as one batch.
+            # Its audit events are small; no full checkpoint per skipped task.
+            for key, task in tasks.items():
+                if task['kind'] in ('node', 'chunk') and len(task['parts'][0]) < 2:
+                    task.update(status='skipped', skip_reason='no_comparison_required')
             state = {'configuration': config, 'run_id': uuid4().hex, 'revision': store.revision,
                      'identity': self.identity(), 'usage': store.usage.snapshot(store.entries),
                      'nodes': nodes, 'edges': edges, 'before': len(store.entries),
                      'active': sorted(store.entries), 'classes': [[i] for i in sorted(store.entries)],
-                     'tasks': tasks, 'deleted': [], 'recoveries': 0}
+                     'tasks': tasks, 'deleted': [], 'recoveries': 0, 'journal_sequence': 0}
             trace.emit('compact_plan', nodes=nodes, edges=edges, configuration=config,
                        usage_snapshot=state['usage'])
+            for key, task in tasks.items():
+                if task['status'] == 'skipped':
+                    trace.emit('compact_task_skipped', task=key, reason=task['skip_reason'])
         self.state = state
+        self._unsaved_updates = 0
         self._class_source = None
         self._class_index = {}
+        self._active_source = None
+        self._active = set()
         self.owner = {i: n for n, ids in state['nodes'].items() for i in ids}
         self.children = getattr(trace, '_compact_children', {})
         trace._compact_children = self.children
@@ -105,6 +232,22 @@ class _Run:
 
     def save(self):
         self.trace.save('compact_state', self.state)
+        self._unsaved_updates = 0
+
+    def update(self, *, tasks=None, unions=(), **fields):
+        # Write-ahead delta. Recovery replays transitions in coordinator order,
+        # so asynchronous group merges/deletions never get reordered on restart.
+        event = {'run_id': self.state['run_id'], 'sequence': self.state['journal_sequence'] + 1,
+                 'tasks': tasks or {}, 'unions': unions, 'fields': fields}
+        self.trace.emit('compact_state_update', **event)
+        _apply_update(self.state, event)
+        self._unsaved_updates += 1
+        if self._unsaved_updates >= 128:
+            self.save()
+
+    def skip(self, key):
+        self.update(tasks={key: {'status': 'skipped', 'skip_reason': 'no_comparison_required'}})
+        self.trace.emit('compact_task_skipped', task=key, reason='no_comparison_required')
 
     def child(self, key):
         if key not in self.children:
@@ -120,21 +263,36 @@ class _Run:
                 combined.events.extend(self.child(key).events)
         return combined.summary()
 
-    def snapshot(self, task):
-        active = set(self.state['active'])
+    def selection(self, task):
+        if self._active_source is not self.state['active']:
+            self._active = set(self.state['active'])
+            self._active_source = self.state['active']
+        active = self._active
         parts = [set(p) & active for p in task['parts']]
         if task['kind'] == 'edge' and any(not p for p in parts):
-            return None
+            return parts, []
         allowed = set().union(*parts)
-        rows, mapping, partitions = [], {}, {}
         if self._class_source is not self.state['classes']:
             self._class_index = {i: tuple(g) for g in self.state['classes'] for i in g}
             self._class_source = self.state['classes']
         relevant = sorted({self._class_index[i] for i in allowed})
+        if len(relevant) < 2 or (task['kind'] in ('edge', 'merge') and sum(bool(p) for p in parts) < 2):
+            relevant = []
+        return parts, relevant
+
+    def display_size(self, task):
+        if 'snapshot' in task:
+            return len(task['snapshot']['mapping'])
+        return len(self.selection(task)[1])
+
+    def snapshot(self, task):
+        parts, relevant = self.selection(task)
+        if not relevant:
+            return None
+        active = self._active
+        rows, mapping, partitions = [], {}, {}
         for group in relevant:
             members = set(group) & active
-            if not members.intersection(allowed):
-                continue
             # A known class appears only once, including on an edge. Its other
             # surviving members are hidden, never lost from the expansion map.
             ranked = rank_group(members, self.state['usage'])
@@ -162,20 +320,19 @@ class _Run:
     def accept(self, key, groups, *, replay=False):
         task = self.state['tasks'][key]
         if task['status'] == 'done':
-            return
+            return set()
         mapping = task['snapshot']['mapping']
-        classes = [set(g) for g in self.state['classes']]
         active = set(self.state['active'])
+        unions, touched = [], set()
         for group in groups:
             members = set().union(*(set(mapping[str(i)]['members']) for i in group)) & active
-            matched = [g for g in classes if g.intersection(members)]
-            members.update(set().union(*matched))
-            classes = [g for g in classes if not g.intersection(members)] + [members]
-        self.state['classes'] = sorted([sorted(g) for g in classes])
-        task.update(status='done', equivalent_groups=groups)
+            unions.append(sorted(members))
+            touched.update(members)
+        affected = {self.owner[i] for g in self.state['classes'] if touched.intersection(g) for i in g}
+        self.update(tasks={key: {'status': 'done', 'equivalent_groups': groups}}, unions=unions)
         self.trace.emit('compact_task_accepted', task=key, groups=groups, replay=replay,
                         snapshot_fingerprint=task['snapshot']['fingerprint'])
-        self.save()
+        return affected
 
     def replay(self, key):
         task = self.state['tasks'][key]
@@ -220,6 +377,7 @@ class _Run:
         leases = set().union(*(set(t['snapshot']['lease_nodes']) for t in tasks.values()
                              if 'snapshot' in t and t['status'] in ('pending', 'running', 'failed')))
         active = set(self.state['active'])
+        affected = set()
         for group in self.state['classes']:
             members = set(group) & active
             nodes = {self.owner[i] for i in members}
@@ -228,11 +386,11 @@ class _Run:
             ranking = rank_group(members, self.state['usage'])
             deleted = members - set(ranking['retained'])
             active.difference_update(deleted)
+            affected.update(self.owner[i] for i in group)
             self.trace.emit('compact_logical_delete', ranking=ranking, deleted=sorted(deleted))
         if active != set(self.state['active']):
-            self.state['active'] = sorted(active)
-            self.state['deleted'] = sorted(set(self.owner) - active)
-            self.save()
+            self.update(active=sorted(active), deleted=sorted(set(self.owner) - active))
+        return affected
 
     def attempt(self, key):
         snap = self.state['tasks'][key]['snapshot']
@@ -245,92 +403,94 @@ class _Run:
 
     def execute(self, workers, retry_failed):
         tasks = self.state['tasks']
+        recovered = {}
         for key, task in tasks.items():
             if self.replay(key):
                 continue
             if task['status'] == 'running':
-                task['status'] = 'failed' if task['window_attempts'] >= 4 else 'pending'
+                recovered[key] = {'status': 'failed' if task['window_attempts'] >= 4 else 'pending'}
+        if recovered:
+            self.update(tasks=recovered)
         failed = [k for k, t in tasks.items() if t['status'] == 'failed']
         if failed and not retry_failed:
             self.save()
             raise CompactionFailed('Retry window exhausted; explicit retry_failed required: ' + ', '.join(failed))
         if failed:
-            self.state['recoveries'] += 1
-            for key in failed:
-                tasks[key].update(status='pending', window_attempts=0, not_before=0)
-            self.trace.emit('compact_recovery_window', tasks=failed, recovery=self.state['recoveries'])
+            recovery = self.state['recoveries'] + 1
+            self.update(tasks={key: {'status': 'pending', 'window_attempts': 0, 'not_before': 0}
+                               for key in failed}, recoveries=recovery)
+            self.trace.emit('compact_recovery_window', tasks=failed, recovery=recovery)
+        self.settle()
+        queue = _ReadyQueue(self)
+        # All deterministic initial skips, plus any newly released no-op work,
+        # are captured together before the first request is dispatched.
         self.save()
         futures, stopped = {}, False
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            while True:
-                self.settle()
-                ready = []
-                if not stopped and len(futures) < workers:
-                    for key, task in tasks.items():
-                        if task['status'] != 'pending' or task['not_before'] > time.time():
-                            continue
-                        if not all(tasks[d]['status'] in ('done', 'skipped') for d in task['dependencies']):
-                            continue
-                        snap = task.get('snapshot') or self.snapshot(task)
-                        if snap is None:
-                            task['status'] = 'skipped'
-                            self.trace.emit('compact_task_skipped', task=key, reason='no_comparison_required')
-                            self.save()
-                            continue
-                        ready.append((-len(snap['mapping']), key))
-                    for _, key in sorted(ready):
-                        if len(futures) >= workers:
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                while True:
+                    while not stopped and len(futures) < workers:
+                        key = queue.pop()
+                        if key is None:
                             break
                         task = tasks[key]
-                        # Construct snapshots at dispatch, never cache a stale
-                        # ready-queue candidate list across a logical deletion.
-                        task.setdefault('snapshot', self.snapshot(task))
-                        task.update(status='running', attempts=task['attempts'] + 1,
-                                    window_attempts=task['window_attempts'] + 1)
-                        self.save()
+                        fields = {'status': 'running', 'attempts': task['attempts'] + 1,
+                                  'window_attempts': task['window_attempts'] + 1}
+                        if 'snapshot' not in task:
+                            fields['snapshot'] = self.snapshot(task)
+                            if fields['snapshot'] is None:
+                                raise RuntimeError('Ready input changed without invalidating its priority')
+                        # Persist the exact input and attempt budget before any
+                        # network call. Retrying never rebuilds this snapshot.
+                        self.update(tasks={key: fields})
                         futures[pool.submit(self.attempt, key)] = key
-                if not futures:
-                    if stopped or all(t['status'] in ('done', 'skipped') for t in tasks.values()):
-                        break
-                    # Backoff uses no worker slot. Dependencies are re-evaluated
-                    # immediately after singleton/empty tasks have completed.
-                    deadlines = [t['not_before'] for t in tasks.values() if t['status'] == 'pending']
-                    delay = max(0, min(deadlines) - time.time()) if deadlines else 0
-                    if delay:
-                        time.sleep(min(delay, 0.1))
-                    continue
-                # Wake for a completion or the next eligible retry, never poll
-                # a full pool and rewrite its large checkpoint while it waits.
-                deadlines = [t['not_before'] for t in tasks.values()
-                             if t['status'] == 'pending' and t['not_before'] > time.time()
-                             and all(tasks[d]['status'] in ('done', 'skipped') for d in t['dependencies'])]
-                timeout = (max(0, min(deadlines) - time.time())
-                           if deadlines and len(futures) < workers and not stopped else None)
-                done, _ = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
-                for future in sorted(done, key=lambda f: futures[f]):
-                    key = futures.pop(future)
-                    task = tasks[key]
-                    try:
-                        groups = future.result()
-                    except Exception as exc:
-                        task['error'] = type(exc).__name__ + ': ' + str(exc)
-                        if task['window_attempts'] >= 4:
-                            task['status'] = 'failed'
-                            stopped = True
+                    deadline = queue.deadline()
+                    if not futures:
+                        if stopped or len(queue.notified) == len(tasks):
+                            break
+                        if deadline is None:
+                            raise RuntimeError('Unfinished compaction tasks have no runnable dependencies')
+                        time.sleep(max(0, min(deadline - time.time(), 1.0)))
+                        continue
+                    timeout = (max(0, deadline - time.time())
+                               if deadline is not None and len(futures) < workers and not stopped else None)
+                    done, _ = wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
+                    completed, affected = [], set()
+                    for future in sorted(done, key=lambda f: futures[f]):
+                        key = futures.pop(future)
+                        task = tasks[key]
+                        try:
+                            groups = future.result()
+                        except Exception as exc:
+                            error = type(exc).__name__ + ': ' + str(exc)
+                            fields = {'error': error}
+                            if task['window_attempts'] >= 4:
+                                fields['status'] = 'failed'
+                                stopped = True
+                            else:
+                                fields.update(status='pending', not_before=time.time() +
+                                              self.client.config.retry_delay_seconds * 2 ** (task['window_attempts'] - 1))
+                            self.update(tasks={key: fields})
+                            self.trace.emit('compact_attempt_failed', task=key, error=error,
+                                            window_attempts=task['window_attempts'])
+                            queue.enqueue(key)
                         else:
-                            task.update(status='pending', not_before=time.time() +
-                                        self.client.config.retry_delay_seconds * 2 ** (task['window_attempts'] - 1))
-                        self.trace.emit('compact_attempt_failed', task=key, error=task['error'],
-                                        window_attempts=task['window_attempts'])
-                        self.save()
-                    else:
-                        # Coordinator/storage failures are not model retries.
-                        self.accept(key, groups)
+                            affected.update(self.accept(key, groups))
+                            completed.append(key)
+                    affected.update(self.settle())
+                    # Existing ready work can change on a union, even when
+                    # deletion is postponed by overlapping request leases.
+                    queue.invalidate(affected)
+                    for key in completed:
+                        queue.finish(key)
+        finally:
+            self.save()
         self.settle()
         if any(t['status'] == 'failed' for t in tasks.values()):
             raise CompactionFailed('Compaction stopped with preserved snapshots; no physical deletion committed')
         if self.identity() != self.state['identity'] or self.store.usage.revision != self.state['usage']['revision']:
             raise ValueError('Cache or usage changed during compaction')
+        self.save()  # Durable logical result precedes the atomic physical commit.
         self.store.delete_many(self.state['deleted'], expected_revision=self.state['revision'],
                                expected_usage_revision=self.state['usage']['revision'], compaction_id=self.state['run_id'])
         self.repair_graph()
@@ -347,12 +507,16 @@ def compact(store: CacheStore, graph: LNG, client: ModelClient, *, expand: bool 
     if type(workers) is not int or workers < 1:
         raise ValueError('workers must be a positive integer')
     trace = trace or Trace()
-    configuration = {'algorithm': 'fixed_edges_v1', 'expand': expand, 'workers': workers,
+    configuration = {'algorithm': 'fixed_edges_v2', 'scheduler': 'dependency_heap_v1',
+                     'checkpoint': 'ordered_journal_v1', 'edge_evidence_delta': 1,
+                     'expand': expand, 'workers': workers,
                      'chunk_size': CHUNK_SIZE, 'keep': KEEP_COUNT, 'prompt': PROMPT_VERSION,
                      'model': asdict(client.config), 'implementation': implementation_signature()}
     state = trace.load('compact_state')
     if state and state['configuration'] != configuration:
         raise ValueError('Compaction checkpoint belongs to a different configuration')
+    if state:
+        _restore_updates(state, trace.events)
     if state and state.get('result'):
         return CompactionResult(**state['result'])
     run = _Run(store, graph, client, trace, configuration, state)
