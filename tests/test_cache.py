@@ -191,6 +191,38 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(result.metrics["api"]["cache_llm"]["discarded_known_total_tokens"], 7)
         self.assertEqual(result.metrics["known_total_tokens"], 24)
 
+    def test_wrapped_final_uses_only_json_and_checks_read_ids(self):
+        self.seed(11)
+        payload = '{"answer":"Verbatim answer","evidence":["d10"],"helpful_history_question_ids":["q10"]}'
+        prefix = 'The evidence includes the code `config({mode: 1})`.\n\n'
+        transport = ScriptedTransport([
+            completion(calls=[("next_page", {})]),
+            completion(calls=[("read_evidence", {"question_ids": ["q10"]})]),
+            completion(raw=prefix + payload.replace('"d10"', '"d00"')),
+            completion(raw=prefix + payload.replace('"q10"', '"q00"')),
+            completion(raw=prefix + '```json\n' + payload + '\n```'),
+        ])
+        result = self.cache(transport).query("new question", FakeRAG())
+        self.assertEqual((result.source, result.answer), ("cache", "Verbatim answer"))
+        self.assertEqual(self.store.entries[result.cache_entry_id].evidence, ("d10",))
+        self.assertEqual(len(transport.chats), 5)
+
+    def test_ambiguous_or_broken_wrapped_finals_still_fail(self):
+        from ir_cache.agent import cache_answer_object
+        from ir_cache.models import InvalidOutput
+
+        answer = '{"answer":null}'
+        for content in (
+            'Analysis.\n' + answer + '\n' + answer,
+            'Analysis.\n' + answer + '\n</｜DSML｜tool_calls>',
+            'Analysis.\n{"answer":"The "quoted" value"}',
+            'Analysis.\n{"other":\n' + answer,
+            'Analysis.\n[\n' + answer,
+            '```json\n' + answer,
+        ):
+            with self.subTest(content=content), self.assertRaises(InvalidOutput):
+                cache_answer_object({"content": content})
+
     def test_invalid_outputs_get_three_retries_then_rag(self):
         self.seed(1)
         transport = ScriptedTransport([completion(raw="bad")] * 4)

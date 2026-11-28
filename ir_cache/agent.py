@@ -3,20 +3,21 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import re
 
-from .models import InvalidOutput, ModelClient, json_content, unique_ids
-from .prompts import CACHE_SYSTEM, LAST_PAGE
+from .models import InvalidOutput, ModelClient, unique_ids
+from .prompts import CACHE_SYSTEM, LAST_PAGE, PROMPT_VERSION
 from .trace import Trace
 from .types import CacheEntry, DocumentProvider
 
 
 READ_TOOL = {"type": "function", "function": {
-    "name": "read_evidence", "description": "完整读取已展示且与用户主问语义等价的缓存问题对应的证据；多个待读取问题请合并请求。已读文档不重复输出正文。",
+    "name": "read_evidence", "description": "Read in full the evidence for displayed cached questions that are semantically equivalent to the user's main question; if there are multiple questions whose evidence needs to be read, combine them into one request. The full text of previously read documents is not returned again.",
     "parameters": {"type": "object", "properties": {
         "question_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
         "required": ["question_ids"], "additionalProperties": False}}}
 NEXT_TOOL = {"type": "function", "function": {
-    "name": "next_page", "description": "查看下一页候选问题，不包含证据。",
+    "name": "next_page", "description": "View the next page of candidate questions, which contains no evidence.",
     "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
 
 
@@ -54,7 +55,46 @@ class CacheOutcome:
     helpful_history_question_ids: tuple[str, ...] = ()
 
 
+def cache_answer_object(message: dict, fields=("answer", "evidence", "helpful_history_question_ids"),
+                        *, object_pairs_hook=None):
+    """Read a final Cache answer verbatim, allowing prose before a standalone JSON object."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise InvalidOutput("Missing Cache answer content")
+    text = content.strip()
+    if not text.startswith(("{", "[")):
+        alternatives = "|".join(re.escape(key) for key in fields)
+        start = re.search(r'^[ \t]*\{(?=\s*"(?:' + alternatives + r')"\s*:)', text, re.MULTILINE)
+        if start is None:
+            raise InvalidOutput("Missing standalone Cache answer JSON")
+        prefix = text[:start.start()].rstrip()
+        text = text[start.start():]
+        fences = re.findall(r"^[ \t]*```[^\n]*", prefix, re.MULTILINE)
+        if len(fences) % 2:
+            opening = prefix.splitlines()[-1].strip().lower()
+            body, _, closing = text.rpartition("\n")
+            if opening not in ("```", "```json") or closing.strip() != "```":
+                raise InvalidOutput("Incomplete or unexpected Cache answer fence")
+            text = body
+        # A prior answer or an open container could make the candidate an example
+        # or a nested fragment. Leave such responses to the existing retry policy.
+        if (re.search(r'"' + re.escape(fields[0]) + r'"\s*:', prefix)
+                or prefix.count("{") != prefix.count("}")
+                or prefix.count("[") != prefix.count("]")):
+            raise InvalidOutput("Ambiguous text before Cache answer JSON")
+    try:
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
+    except json.JSONDecodeError as exc:
+        raise InvalidOutput(f"Invalid Cache answer JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
+
+
 class CacheAgent:
+    prompt_version = PROMPT_VERSION
+    system_prompt = CACHE_SYSTEM
+    last_page_instruction = LAST_PAGE
+    read_tool = READ_TOOL
+    next_tool = NEXT_TOOL
+
     def __init__(self, client: ModelClient, documents: DocumentProvider, page_size: int = 10):
         self.client = client
         self.documents = documents
@@ -73,12 +113,14 @@ class CacheAgent:
             else:
                 page = self._next_page(state)
                 state["messages"] = [
-                    {"role": "system", "content": CACHE_SYSTEM},
+                    {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": json.dumps({"question": question, **page}, ensure_ascii=False)},
                 ]
             trace.save("cache_state", state)
         if state["question"] != question:
             raise ValueError("Cache conversation belongs to a different question")
+        if state["messages"] and state["messages"][0]["content"] != self.system_prompt:
+            raise ValueError("Cache conversation belongs to a different prompt")
 
         while "outcome" not in state:
             # A resumed process finishes only the pending, uncommitted tools.
@@ -95,7 +137,7 @@ class CacheAgent:
                 trace.emit("tool", stage="cache", call=call, output=output)
                 trace.save("cache_state", state)
 
-            specs = [READ_TOOL] + ([NEXT_TOOL] if self._has_next(state) else [])
+            specs = [self.read_tool] + ([self.next_tool] if self._has_next(state) else [])
             message, decision = self.client.chat(
                 state["messages"], specs, lambda m: self._validate(m, state),
                 trace=trace, stage="cache_llm", retries=3,
@@ -129,7 +171,7 @@ class CacheAgent:
             {"id": row["id"], "question": row["question"]} for row in state["candidates"][start:stop]],
             "has_next": self._has_next(state)}
         if not self._has_next(state):
-            page["instruction"] = LAST_PAGE
+            page["instruction"] = self.last_page_instruction
         return page
 
     def _validate(self, message: dict, state: dict) -> dict:
@@ -145,7 +187,7 @@ class CacheAgent:
                 elif call["args"]:
                     raise InvalidOutput("next_page takes no arguments")
             return {"kind": "tools", "calls": calls}
-        data = json_content(message)
+        data = cache_answer_object(message)
         if not isinstance(data, dict) or "answer" not in data:
             raise InvalidOutput("Expected an answer object")
         answer = data["answer"]

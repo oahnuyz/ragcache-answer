@@ -14,6 +14,7 @@
 !/tests/__init__.py
 !/tests/helpers.py
 !/tests/test_cache.py
+!/tests/test_history_answer.py
 !/tests/test_cache_metrics.py
 !/tests/test_boundaries.py
 !/tests/test_compaction.py

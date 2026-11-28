@@ -1,0 +1,139 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from ir_cache.adapters.reference import ReferenceBackend
+from ir_cache.service import CacheConfig, IRCache
+from ir_cache.store import CacheStore
+from ir_cache.types import CacheEntry
+from tests.helpers import ScriptedTransport, completion
+from tests.test_cache import CountingDocuments
+
+
+def read_answers(*ids):
+    return completion(calls=[("read_answer", {"question_ids": list(ids)})])
+
+
+def select(question_id):
+    return completion({"selected_question_id": question_id})
+
+
+class HistoryAnswerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = CacheStore(self.root / "cache.db", embedding_identity={}, corpus_id="fixture")
+        self.addCleanup(self.store.close)
+        self.docs = CountingDocuments({key: "PRIVATE document body" for key in ("d0", "doc-A", "doc-B")})
+        self.saved_answer = "  Original answer.\nSecond paragraph.  "
+        for row in (
+            CacheEntry("a", "Question A?", ("doc-A",), "First answer."),
+            CacheEntry("b", "Question B?", ("doc-B",), self.saved_answer),
+            CacheEntry("c", "Question C?", ("doc-A", "doc-B"), "Third answer."),
+            CacheEntry("d", "Question D?", ("d0",), " \n"),
+            CacheEntry("e", "Question E?", ("d0",)),
+        ):
+            self.store.put(row, [1, 0])
+
+    def query(self, transport, *, pages=2, request_id="query", rag=None):
+        config = CacheConfig(page_size=2, max_candidates=2 * pages, reuse_mode="history_answer")
+        cache = IRCache(self.store, self.docs, transport.client(), config=config, run_directory=self.root)
+        return cache, cache.query("current", rag, request_id=request_id)
+
+    def test_first_page_batch_returns_exactly_one_verbatim_answer(self):
+        transport = ScriptedTransport([read_answers("a", "b"), select("b")])
+        cache, result = self.query(transport)
+        self.assertEqual((result.answer, result.helpful_history_question_ids), (self.saved_answer, ("b",)))
+        self.assertEqual((result.source, result.pages_viewed, result.evidence, result.cache_entry_id),
+                         ("cache", 1, (), None))
+        self.assertFalse(self.docs.reads)
+        self.assertEqual(len(transport.chats), 2)
+        first, second = transport.chats
+        self.assertEqual({t["function"]["name"] for t in first["tools"]}, {"read_answer", "next_page"})
+        page = json.loads(first["messages"][1]["content"])
+        self.assertEqual(page["questions"], [{"id": "a", "question": "Question A?"},
+                                             {"id": "b", "question": "Question B?"}])
+        payload = json.loads(second["messages"][-1]["content"])
+        self.assertEqual(payload, {"answers": [{"question_id": "a", "answer": "First answer."},
+                                               {"question_id": "b", "answer": self.saved_answer}]})
+        wire = json.dumps(transport.chats)
+        for hidden in ("read_evidence", "doc-A", "doc-B", "PRIVATE document body", "Third answer."):
+            self.assertNotIn(hidden, wire)
+        counts = self.store.usage.snapshot(self.store.entries)["counts"]
+        self.assertEqual((counts["a"]["historical"], counts["b"]["historical"]), (1, 2))
+        self.assertEqual(cache._trace("queries", "query").load("query_state")["configuration"]["prompt"],
+                         "ir-cache-bright-history-answer-v1-en")
+
+    def test_page_two_inherits_only_selected_entry_even_if_it_was_displayed_on_page_one(self):
+        transport = ScriptedTransport([completion(calls=[("next_page", {})]), read_answers("c", "b", "d"),
+                                       select("d"), select("b")])
+        cache, result = self.query(transport)
+        self.assertEqual(result.pages_viewed, 2)
+        self.assertEqual(result.evidence, ("doc-B",))
+        cached = self.store.entries[result.cache_entry_id]
+        self.assertEqual((cached.answer, cached.evidence), (self.saved_answer, ("doc-B",)))
+        self.assertEqual(cache.graph.question_node[cached.id], cache.graph.question_node["b"])
+        self.assertEqual(result.helpful_history_question_ids, ("b",))
+        self.assertEqual(transport.chats[-2], transport.chats[-1])
+        self.assertFalse(self.docs.reads)
+
+    def test_invalid_batch_has_no_partial_reads(self):
+        transport = ScriptedTransport([read_answers("a", "c"), read_answers("a", "a"),
+                                       read_answers(), read_answers("a", "b"), select("a")])
+        cache, result = self.query(transport)
+        self.assertTrue(all(p == transport.chats[0] for p in transport.chats[:4]))
+        state = cache._trace("queries", "query").load("cache_state")
+        self.assertEqual(state["read_question_ids"], ["a", "b"])
+        self.assertEqual(result.helpful_history_question_ids, ("a",))
+
+    def test_rejected_batch_cannot_be_selected_after_continuing(self):
+        transport = ScriptedTransport([read_answers("a"), completion(calls=[("next_page", {})]),
+                                       select("a"), read_answers("b", "c"), select("a"), select("c")])
+        _, result = self.query(transport)
+        self.assertEqual((result.answer, result.evidence), ("Third answer.", ("doc-A", "doc-B")))
+        self.assertEqual(result.helpful_history_question_ids, ("c",))
+        self.assertFalse(self.docs.reads)
+
+    def test_exhaustion_and_missing_answers_replay_baseline(self):
+        record = dict(question="current", identity={"version": 1}, answer="RISE answer", evidence=["doc-A"],
+                      score=3, total_tokens=1000, input_tokens=900, output_tokens=100, iterations=8,
+                      active_seconds=12)
+        backend = ReferenceBackend({"current": record}, identity=record["identity"], fallback=None,
+                                   documents=self.docs)
+        transport = ScriptedTransport([select(None), read_answers("d"), select(None),
+                                       read_answers("e"), select(None)])
+        _, result = self.query(transport, pages=3, rag=backend)
+        self.assertEqual((result.source, result.answer, result.evidence), ("rag", "RISE answer", ("doc-A",)))
+        self.assertEqual((result.pages_viewed, result.helpful_history_question_ids), (3, ()))
+        self.assertEqual(result.rag_metadata["score"], 3)
+        self.assertEqual(result.rag_metadata["baseline"]["actual_rag_requests"], 0)
+        for previous, qid in ((2, "d"), (4, "e")):
+            payload = json.loads(transport.chats[previous]["messages"][-1]["content"])
+            self.assertEqual(payload["answers"], [{"question_id": qid, "answer": None}])
+        self.assertEqual([t["function"]["name"] for t in transport.chats[-1]["tools"]], ["read_answer"])
+
+    def test_selection_refuses_unread_id_forged_content_and_multiple_ids(self):
+        transport = ScriptedTransport([select("a"), read_answers("a", "b"), select(["a", "b"]),
+                                       completion(raw='{"selected_question_id":"a","selected_question_id":"b"}'),
+                                       completion({"selected_question_id": "a", "answer": "rewritten"}),
+                                       completion(raw='```json\n{"selected_question_id":"b"}\n```')])
+        _, result = self.query(transport)
+        self.assertEqual(result.answer, self.saved_answer)
+        self.assertTrue(all(p == transport.chats[-1] for p in transport.chats[-4:]))
+
+    def test_interrupted_batch_resumes_without_rereading_or_double_credit(self):
+        first = ScriptedTransport([read_answers("a", "b"), KeyboardInterrupt()])
+        with self.assertRaises(KeyboardInterrupt):
+            self.query(first)
+        with self.assertRaisesRegex(ValueError, "different question or configuration"):
+            IRCache(self.store, self.docs, first.client(), run_directory=self.root).query("current", request_id="query")
+        resumed = ScriptedTransport([select("b")])
+        _, result = self.query(resumed)
+        completed = ScriptedTransport()
+        _, again = self.query(completed)
+        self.assertEqual(again, result)
+        self.assertEqual(len(resumed.requests), 1)
+        self.assertEqual(completed.requests, [])
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)["counts"]["b"]["historical"], 2)

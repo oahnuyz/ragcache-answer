@@ -8,6 +8,10 @@
 
 ## 本地运行
 
+本分支支持 BRIGHT 历史答案复用。在配置文件的 `cache` 对象里设 `"reuse_mode": "history_answer"`，或在 Python 中使用 `CacheConfig(reuse_mode="history_answer")`。默认值为 `"evidence"`。
+
+在历史答案模式下，模型逐题判断同义，再用 `read_answer(question_ids=[...])` 批量读取已展示问题的答案。最终只返回一个 `selected_question_id` 或 `null`。系统按 ID 原样复用所选答案，仅为该 ID 计一次使用。第一页命中直接返回，展示过第二页后命中则将所选条目的证据随答案写入当前查询的新条目。候选耗尽后按已有配置回源。
+
 Python 3.9+，从项目根目录运行即可，不需要安装依赖：
 
 ```bash

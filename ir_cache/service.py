@@ -9,9 +9,9 @@ from uuid import uuid4
 
 from .agent import CacheAgent
 from .compaction import CompactionResult, compact
+from .history_answer import HistoryAnswerAgent
 from .lng import LNG
 from .models import ModelClient, RetryExhausted
-from .prompts import PROMPT_VERSION
 from .store import CacheStore
 from .trace import Trace, implementation_signature
 from .types import CacheEntry, DocumentProvider, QueryResult, RAGAnswer, RAGBackend
@@ -26,6 +26,7 @@ class CacheConfig:
     max_candidates: int = 60
     page_size: int = 10
     similarity_threshold: float | None = None
+    reuse_mode: str = "evidence"
 
     def __post_init__(self):
         if not 1 <= self.max_candidates <= 60 or not 1 <= self.page_size <= 10:
@@ -45,6 +46,12 @@ class IRCache:
         self.documents = documents
         self.client = client
         self.config = config or CacheConfig()
+        if self.config.reuse_mode == "history_answer":
+            self._agent_type = HistoryAnswerAgent
+        elif self.config.reuse_mode == "evidence":
+            self._agent_type = CacheAgent
+        else:
+            raise ValueError("reuse_mode must be 'evidence' or 'history_answer'")
         self.run_directory = Path(run_directory) if run_directory is not None else None
         self.graph = LNG()
         for entry in store.entries.values():
@@ -94,7 +101,7 @@ class IRCache:
         request_id = request_id or uuid4().hex
         trace = self._trace("queries", request_id)
         configuration = {"cache": asdict(self.config), "model": asdict(self.client.config),
-                         "prompt": PROMPT_VERSION, "corpus_id": self.store.corpus_id,
+                         "prompt": self._agent_type.prompt_version, "corpus_id": self.store.corpus_id,
                          "implementation": implementation_signature()}
         state = trace.load("query_state") or {"question": question, "request_id": request_id,
                                                "configuration": configuration}
@@ -134,7 +141,7 @@ class IRCache:
             trace.save("query_state", state)
         if "cache_outcome" not in state:
             candidates = [CacheEntry(**{**r, "evidence": tuple(r["evidence"])}) for r in state["candidates"]]
-            agent = CacheAgent(self.client, self.documents, self.config.page_size)
+            agent = self._agent_type(self.client, self.documents, self.config.page_size)
             with trace.span("cache_agent_wall"):
                 try:
                     outcome = agent.run(question, candidates, trace)
