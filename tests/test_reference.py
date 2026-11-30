@@ -5,7 +5,7 @@ import unittest
 
 from ir_cache.adapters.reference import ReferenceBackend
 from ir_cache.documents import MemoryDocumentProvider
-from ir_cache.service import IRCache
+from ir_cache.service import CacheConfig, IRCache
 from ir_cache.store import CacheStore
 from ir_cache.trace import Trace
 from ir_cache.types import CacheEntry, RAGAnswer
@@ -60,7 +60,7 @@ class ReferenceTests(unittest.TestCase):
                 store.put(CacheEntry('a','q',('d',)),[1,0])
                 transport=ScriptedTransport([completion(calls=[('read_evidence',{'question_ids':['a']})]),
                      completion({'answer':'cache answer','helpful_history_question_ids':['a']})])
-                cache=IRCache(store,self.docs,transport.client())
+                cache=IRCache(store,self.docs,transport.client(),config=CacheConfig(reuse_mode="evidence"))
                 r=cache.query('q',self.backend({'q':self.record}))
                 self.assertEqual(r.answer,'cache answer');self.assertEqual(r.rag_metadata,{})
                 self.assertEqual(r.metrics['known_total_tokens'],17);self.assertEqual(self.calls,0)

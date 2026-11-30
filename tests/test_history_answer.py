@@ -38,7 +38,7 @@ class HistoryAnswerTests(unittest.TestCase):
             self.store.put(row, [1, 0])
 
     def query(self, transport, *, pages=2, request_id="query", rag=None):
-        config = CacheConfig(page_size=2, max_candidates=2 * pages, reuse_mode="history_answer")
+        config = CacheConfig(page_size=2, max_candidates=2 * pages)
         cache = IRCache(self.store, self.docs, transport.client(), config=config, run_directory=self.root)
         return cache, cache.query("current", rag, request_id=request_id)
 

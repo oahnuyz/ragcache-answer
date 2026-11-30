@@ -48,7 +48,7 @@ class CacheTests(unittest.TestCase):
             self.store.put(CacheEntry(f"q{i:02}", f"Question {i}", evidence), [1.0, 0.0])
 
     def cache(self, transport, **config):
-        return IRCache(self.store, self.docs, transport.client(), config=CacheConfig(**config), run_directory=self.root)
+        return IRCache(self.store, self.docs, transport.client(), config=CacheConfig(reuse_mode="evidence", **config), run_directory=self.root)
 
     def test_first_page_success_does_not_put(self):
         self.seed(2)

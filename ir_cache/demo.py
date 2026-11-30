@@ -42,15 +42,14 @@ class DemoTransport:
             message = {"role": "assistant", "content": json.dumps({"equivalent_groups": [g for g in kept.values() if len(g) > 1]})}
         elif messages[-1]["role"] == "tool":
             read = json.loads(messages[-1]["content"])
-            ids = [q["id"] for d in read.get("documents", []) + read.get("already_read", [])
-                   for q in d.get("questions", [])]
-            message = {"role": "assistant", "content": json.dumps({"answer": "12 March 2025", "evidence": ["atlas_launch"], "helpful_history_question_ids": ids[:1]})}
+            selected = next((row["question_id"] for row in read["answers"] if row["answer"]), None)
+            message = {"role": "assistant", "content": json.dumps({"selected_question_id": selected})}
         else:
             page = json.loads(messages[-1]["content"])
             ids = [row["id"] for row in page["questions"] if "owner" not in row["question"].lower()]
             message = {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "demo_read", "type": "function", "function": {
-                    "name": "read_evidence", "arguments": json.dumps({"question_ids": ids})}}]}
+                    "name": "read_answer", "arguments": json.dumps({"question_ids": ids})}}]}
         return {"model": "demo-chat", "choices": [{"message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
 

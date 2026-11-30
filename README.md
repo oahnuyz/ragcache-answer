@@ -6,52 +6,35 @@ Python 包名和命令入口均为 `ir_cache`。核心模块只用 Python 标准
 
 | 模式 | 模型读什么 | 谁提供最终答案 |
 | --- | --- | --- |
-| `history_answer`（本分支的读答案模式，需显式启用） | 用 `read_answer` 批量读取同义历史问题的已存答案 | 模型选一个 ID，程序返回对应的答案原文 |
-| `evidence`（配置省略时的默认值） | 用 `read_evidence` 读取同义历史问题关联的证据原文 | 模型依据所读材料生成新答案 |
+| `history_answer`（默认） | 用 `read_answer` 批量读取同义历史问题的已存答案 | 模型选一个 ID，程序返回对应的答案原文 |
+| `evidence`（可选） | 用 `read_evidence` 读取同义历史问题关联的证据原文 | 模型依据所读材料生成新答案 |
 
 ## 快速开始
 
 ### 离线验证答案复用
 
-从仓库根目录用 Python 3.9+ 运行。下面两条命令均可离线执行，无需 API 密钥。第一条专门验证批量读取、答案逐字复用、翻页后的证据继承和断点恢复，第二条运行全套测试。
+在仓库根目录用 Python 3.9+ 运行以下命令即可体验默认模式。示例使用固定模型响应，首次查询会回源并保存答案，随后换一种问法，从 Cache 选中并返回历史答案。每次运行请使用新的示例目录。
 
 ```bash
-python3 -B -m unittest tests.test_history_answer -v
-python3 -B -m unittest discover -s tests -t .
+python3 -m ir_cache demo --directory runs/my-first-demo
 ```
+
+输出中，`cold_query.source` 应为 `"rag"`，`cache_query.source` 应为 `"cache"`，两者的答案均为 `"12 March 2025"`。
 
 ### 用自己的模型网关运行一次
 
-从自带的 Atlas 示例配置生成读答案配置。配置放在同一目录，使示例文档清单的相对路径继续有效。此示例使用单独的数据库和日志目录。
+直接使用自带的 `configs/local.example.json`。在当前终端设置环境变量 `IR_CACHE_API_KEY`，并核对配置里的 `models.base_url`、模型名及预期响应版本。示例网关默认为 `http://127.0.0.1:18081`，需提供下文所列的 embedding 和 chat 接口。先存一条有答案的历史问题，再用另一种问法查询。
 
 ```bash
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-example = Path("configs/local.example.json")
-config = json.loads(example.read_text(encoding="utf-8"))
-config["cache"]["reuse_mode"] = "history_answer"
-config["database"] = "../runs/answer-example/cache.sqlite3"
-config["run_directory"] = "../runs/answer-example"
-example.with_name("answer.local.json").write_text(
-    json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-)
-PY
-```
-
-在当前终端设置环境变量 `IR_CACHE_API_KEY`，并在 `configs/answer.local.json` 中核对 `models.base_url`、模型名及预期响应版本。示例网关默认为 `http://127.0.0.1:18081`，需提供下文所列的 embedding 和 chat 接口。先存一条有答案的历史问题，再用另一种问法查询。
-
-```bash
-python3 -m ir_cache --config configs/answer.local.json put \
+python3 -m ir_cache --config configs/local.example.json put \
   "When did Project Atlas launch?" --id atlas-launch-date \
   --answer "12 March 2025" --evidence atlas_launch
 
-python3 -m ir_cache --config configs/answer.local.json query \
+python3 -m ir_cache --config configs/local.example.json query \
   "On what date was Project Atlas launched?" --request-id atlas-date-001
 ```
 
-首次运行时库里只有这一条。若模型选中它，CLI 返回的 `source` 为 `"cache"`，`answer` 为 `"12 March 2025"`，`helpful_history_question_ids` 为 `["atlas-launch-date"]`。这个示例没有配置回源后端，未命中时会抛出 `CacheMiss`。接入自己的后端后即可处理冷启动与未命中查询。已有的 `python3 -m ir_cache demo --directory runs/my-first-demo` 演示的是默认证据模式，使用固定模型响应和样例回退答案。
+首次运行时库里只有这一条。若模型选中它，CLI 返回的 `source` 为 `"cache"`，`answer` 为 `"12 March 2025"`，`helpful_history_question_ids` 为 `["atlas-launch-date"]`。这个示例没有配置回源后端，未命中时会抛出 `CacheMiss`。接入自己的后端后即可处理冷启动与未命中查询。
 
 ## 一次历史答案查询如何执行
 
@@ -111,7 +94,7 @@ python3 -m ir_cache --config configs/answer.local.json query \
 ```python
 from ir_cache.configuration import open_cache
 
-cache, rag = open_cache("configs/answer.local.json")
+cache, rag = open_cache("configs/local.example.json")
 try:
     result = cache.query("On what date was Project Atlas launched?", rag,
                          request_id="atlas-date-001")
@@ -143,7 +126,7 @@ class MyRAG:
 
 ## 证据复用模式
 
-将 `reuse_mode` 设为 `evidence` 时，模型通过 `read_evidence(question_ids)` 阅读同义问题关联的文档，并根据正文生成答案。工具合并重复文档，已显示过的正文保留文档引用和本次关联问题。
+在 JSON 配置的 `cache` 对象中加入 `"reuse_mode": "evidence"`（Python API 使用 `CacheConfig(reuse_mode="evidence")`）后，模型通过 `read_evidence(question_ids)` 阅读同义问题关联的文档，并根据正文生成答案。工具合并重复文档，已显示过的正文保留文档引用和本次关联问题。
 
 成功时模型返回 `answer` 和 `helpful_history_question_ids`。程序要求至少读过一篇证据，且有用问题 ID 必须来自已经读取的历史问题。实际展示第二页后，成功结果还必须附非空的 `evidence`，其中每个 ID 均须属于已读文档。仍无法作答时模型返回 `{"answer":null}`。两种模式都支持自动翻至下一页，以及对无效模型输出重试当前轮，最多三次重试。
 
@@ -160,8 +143,8 @@ LNG 按证据组织历史问题。一个节点代表一个规范化、非空的�
 模型返回同义成员的编号，程序校验后按冻结的使用频次排名。**公开分支的近期窗口为 200 次使用事件，每个同义组最多保留 2 条。** 使用事件包含入库和被查询实际采用。最近的 BRIGHT 218 题实验使用了窗口 400、每组保留 1 条的配置。公开分支的取值见 [scoring.py](ir_cache/scoring.py)。全部任务完成后，SQLite 一次提交删除、FIFO 清理和恢复凭据，再更新内存中的 LNG。
 
 ```bash
-python3 -m ir_cache --config configs/answer.local.json compact --mode node --run-id node-001
-python3 -m ir_cache --config configs/answer.local.json compact --mode one-hop --workers 10 --run-id hop-001
+python3 -m ir_cache --config configs/local.example.json compact --mode node --run-id node-001
+python3 -m ir_cache --config configs/local.example.json compact --mode one-hop --workers 10 --run-id hop-001
 ```
 
 每次只执行一轮，不自动迭代到收敛。瘦身安排在实验阶段之间，期间暂停新的 query 和 put。当前一个缓存数据库由一个进程/实例管理；并行发生在公共池中的 LLM 请求，不是多个进程共同修改缓存。
@@ -183,7 +166,7 @@ SQLite 保存条目和向量；LNG 为内存派生结构，启动时从条目重
 
 证据路径必须属于已检索工作区并能映射回原始文档 ID。此检查能排除未知路径，不能机械证明 LLM 引用的内容确实支持答案；尤其 bash 可以以多种方式读取文本，不能把“文件已检索”当成“内容已被充分阅读”。
 
-在 Linux 上接入时，需要 RISE 的 Python 环境、`bwrap` 和 `rg`。参考 [服务器配置示例](configs/server214.example.json)，将文档清单、RISE 仓库、索引和 `rg` 路径改为本机位置，并显式设置所需的 `cache.reuse_mode`。如需回放已有 baseline，可配置 [ReferenceBackend](ir_cache/adapters/reference.py)。它核对原问题和兼容性标识后返回保存的答案、证据、评分与成本。
+在 Linux 上接入时，需要 RISE 的 Python 环境、`bwrap` 和 `rg`。参考 [服务器配置示例](configs/server214.example.json)，将文档清单、RISE 仓库、索引和 `rg` 路径改为本机位置。如需回放已有 baseline，可配置 [ReferenceBackend](ir_cache/adapters/reference.py)。它核对原问题和兼容性标识后返回保存的答案、证据、评分与成本。
 
 ## Trace、计时和恢复
 

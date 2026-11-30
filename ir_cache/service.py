@@ -26,7 +26,7 @@ class CacheConfig:
     max_candidates: int = 60
     page_size: int = 10
     similarity_threshold: float | None = None
-    reuse_mode: str = "evidence"
+    reuse_mode: str = "history_answer"
 
     def __post_init__(self):
         if not 1 <= self.max_candidates <= 60 or not 1 <= self.page_size <= 10:
