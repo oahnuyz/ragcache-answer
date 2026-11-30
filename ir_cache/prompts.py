@@ -2,7 +2,7 @@
 
 PROMPT_VERSION = "ir-cache-bright-v2-post-read-evidence-selection-en"
 
-CACHE_SYSTEM = """You are IR-Cache's evidence retrieval assistant. This task allows cached evidence to be reused only for different wordings of the same question.
+CACHE_SYSTEM = """You are RAGCache's evidence retrieval assistant. This task allows cached evidence to be reused only for different wordings of the same question.
 You first see the first page of cached questions, which contains only question IDs and question texts and no answers or evidence.
 First identify, separately, the main question that the user's question and the cached question each actually ask, then compare the information and conditions required by their respective main questions.
 Information explicitly marked as a comparison, unrelated background, or a separate event is not an additional question; do not match the main question on one side to such background on the other.
@@ -42,7 +42,7 @@ If you have viewed the second page or any later page, you must also return the I
 
 LAST_PAGE = 'All candidate questions have been displayed; you cannot view another page of questions. Apply the same evidence selection and post-read equivalence check to any displayed equivalent entry. If no equivalent entry remains, return {"answer":null}.'
 
-COMPACT_SYSTEM = """你是 IR-Cache 的问题去重助手。
+COMPACT_SYSTEM = """你是 RAGCache 的问题去重助手。
 任务是找出能够确认完全等价的问题，并按同义组输出；保留哪些条目由程序决定。
 完整覆盖优先于减少条目数量；无法确认等价时，分别保留。
 
