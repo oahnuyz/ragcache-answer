@@ -1,40 +1,76 @@
-# IR-Cache
+# ragcache-answer
 
-一个问题到证据文档集合的 RAG 缓存模块。核心模块不依赖 RISE、BM25 或第三方 Python 包；RISE 接入单独放在 `ir_cache/adapters/rise.py`。
+一个支持**原样复用历史答案**的 RAG 缓存。用户换一种问法时，系统先按问题向量检索历史条目。模型逐页比较题面，读取同义问题的历史答案，最终选出一个问题 ID。程序用这个 ID 取出已存答案并原样返回。找不到可复用答案时，查询交给配置的 RAG 后端。
 
-当前主流程覆盖分页检索、完整证据读取、回退与入库、有用历史问题计数、按边 LNG 去重、公共并发池、trace 和恢复。实验专用编排与产物不纳入此 Git 仓库。
+Python 包名和命令入口均为 `ir_cache`。核心模块只用 Python 标准库。两种复用模式共享 SQLite 缓存、向量检索和 LNG 去重，可通过 `cache.reuse_mode` 切换。
 
-按边调度、频次公式、初始化和恢复的完整约定见 [设计说明](docs/edge_compaction.md)；[方案三](docs/frequency_scheme3_alternative.md) 单独作为未启用备选。
+| 模式 | 模型读什么 | 谁提供最终答案 |
+| --- | --- | --- |
+| `history_answer`（本分支的读答案模式，需显式启用） | 用 `read_answer` 批量读取同义历史问题的已存答案 | 模型选一个 ID，程序返回对应的答案原文 |
+| `evidence`（配置省略时的默认值） | 用 `read_evidence` 读取同义历史问题关联的证据原文 | 模型依据所读材料生成新答案 |
 
-## 本地运行
+## 快速开始
 
-本分支支持 BRIGHT 历史答案复用。在配置文件的 `cache` 对象里设 `"reuse_mode": "history_answer"`，或在 Python 中使用 `CacheConfig(reuse_mode="history_answer")`。默认值为 `"evidence"`。
+### 离线验证答案复用
 
-在历史答案模式下，模型逐题判断同义，再用 `read_answer(question_ids=[...])` 批量读取已展示问题的答案。最终只返回一个 `selected_question_id` 或 `null`。系统按 ID 原样复用所选答案，仅为该 ID 计一次使用。第一页命中直接返回，展示过第二页后命中则将所选条目的证据随答案写入当前查询的新条目。候选耗尽后按已有配置回源。
-
-Python 3.9+，从项目根目录运行即可，不需要安装依赖：
-
-```bash
-python3 -B -m unittest tests.test_cache tests.test_cache_metrics tests.test_boundaries tests.test_compaction tests.test_lng tests.test_rise_adapter tests.test_usage tests.test_scoring tests.test_reference -v
-python3 -m ir_cache demo --directory runs/my-first-demo
-```
-
-离线 demo 使用固定模型响应和两篇样例文档，展示冷启动回退、Cache 命中和去重。每次 demo 使用新目录，避免将上一次的状态误当成新实验。
-
-使用真实模型运行同一个小样例：
+从仓库根目录用 Python 3.9+ 运行。下面两条命令均可离线执行，无需 API 密钥。第一条专门验证批量读取、答案逐字复用、翻页后的证据继承和断点恢复，第二条运行全套测试。
 
 ```bash
-export IR_CACHE_API_KEY='<你的 API Key>'
-python3 -m ir_cache demo --live --directory runs/my-first-live-demo
+python3 -B -m unittest tests.test_history_answer -v
+python3 -B -m unittest discover -s tests -t .
 ```
 
-`--live` 使用真实 embedding 和 LLM，但 **RAG 回退仍是明确标记的固定样例**，没有运行服务器上的 RISE。
+### 用自己的模型网关运行一次
 
-API Key 只从环境变量读取，不进入配置、缓存记录或 trace。默认本地 API 地址是 `http://127.0.0.1:18081`，服务器配置使用 `http://127.0.0.1:8081`。
+从自带的 Atlas 示例配置生成读答案配置。配置放在同一目录，使示例文档清单的相对路径继续有效。此示例使用单独的数据库和日志目录。
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+example = Path("configs/local.example.json")
+config = json.loads(example.read_text(encoding="utf-8"))
+config["cache"]["reuse_mode"] = "history_answer"
+config["database"] = "../runs/answer-example/cache.sqlite3"
+config["run_directory"] = "../runs/answer-example"
+example.with_name("answer.local.json").write_text(
+    json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+)
+PY
+```
+
+在当前终端设置环境变量 `IR_CACHE_API_KEY`，并在 `configs/answer.local.json` 中核对 `models.base_url`、模型名及预期响应版本。示例网关默认为 `http://127.0.0.1:18081`，需提供下文所列的 embedding 和 chat 接口。先存一条有答案的历史问题，再用另一种问法查询。
+
+```bash
+python3 -m ir_cache --config configs/answer.local.json put \
+  "When did Project Atlas launch?" --id atlas-launch-date \
+  --answer "12 March 2025" --evidence atlas_launch
+
+python3 -m ir_cache --config configs/answer.local.json query \
+  "On what date was Project Atlas launched?" --request-id atlas-date-001
+```
+
+首次运行时库里只有这一条。若模型选中它，CLI 返回的 `source` 为 `"cache"`，`answer` 为 `"12 March 2025"`，`helpful_history_question_ids` 为 `["atlas-launch-date"]`。这个示例没有配置回源后端，未命中时会抛出 `CacheMiss`。接入自己的后端后即可处理冷启动与未命中查询。已有的 `python3 -m ir_cache demo --directory runs/my-first-demo` 演示的是默认证据模式，使用固定模型响应和样例回退答案。
+
+## 一次历史答案查询如何执行
+
+1. **固定本次候选。** 系统为当前问题计算向量，按余弦相似度排序并应用配置的阈值。每页只向模型展示问题 ID 和题面。默认最多 60 条、每页 10 条。保持每页 10 条时，将 `max_candidates` 设为 50 或 60，分别对应最多 5 页或 6 页。
+2. **先判断同义，再读答案。** 英文提示词要求逐条核对主问、主体、时间、版本、会改变答案的条件以及所有子问。能够确认同义后，模型可在一次 `read_answer` 里传入多个已展示、尚未读取的 ID。工具只返回这些 ID 和对应答案。空答案不可选。[完整英文提示词](ir_cache/history_answer_prompt.py)
+3. **选择一个答案。** 如果某个答案只覆盖了部分内容，模型要重新比较两道题。若仍确认同义，该答案可以复用；若判断不同义，就丢弃该候选。当前批次有可用答案时，模型选择其中最适用的一条，返回 `{"selected_question_id":"所选ID"}`。程序按 ID 取出原文，保留空格和换行。
+4. **处理翻页与回源。** 每次读取都会替换可选 ID 集合，翻页会清空它。例如先读 `[A, B]`，再读 `[C]`，此时提交 `B` 会触发校验重试。如果已展示题目里还有未读的同义问题，可以继续读取；否则可以翻页。模型返回 `{"selected_question_id":null}` 且仍有下一页时，程序自动翻页。候选耗尽仍无可用答案、起初没有候选，或模型调用耗尽重试时，进入回源流程。
+
+| 查询结果 | 调用方拿到的答案和证据 | 入库及计数 |
+| --- | --- | --- |
+| 只展示第一页即命中 | 所选答案原文，`evidence` 为空 | 只给选中的历史条目计一次使用，当前题不新增条目 |
+| 已展示第二页或更后页才命中 | 所选答案原文及该条目关联的证据 ID | 当前题以同一份答案和证据入库，所选历史条目计一次使用 |
+| 回源成功 | 后端返回的答案及其证据 ID | 当前题按回源结果入库 |
+
+入库取决于**实际展示过几页**。即使最终选中的历史问题出现在第一页，只要已经翻到第二页，就走第二行规则。读答案期间，模型看不到证据正文或证据 ID；由程序完成证据继承。公开接口返回历史问题 ID，便于评测程序关联已有评分，选择答案本身不触发评分。
 
 ## 模型接口
 
-请求模型名称固定为 `doubao-embedding-vision` 和 `deepseek-v4-flash`。本地网关已经实测：
+示例配置使用 `doubao-embedding-vision` 计算问题向量，使用 `deepseek-v4-flash` 进行工具调用。网关需要支持以下协议。
 
 | 项目 | 实际协议 |
 | --- | --- |
@@ -57,6 +93,8 @@ API Key 只从环境变量读取，不进入配置、缓存记录或 trace。默
 | --- | --- |
 | `service.py` | `IRCache.query / put / delete / compact`，程序侧回退与入库规则 |
 | `agent.py` | 问题分页、工具参数校验、证据读取和会话恢复 |
+| [history_answer.py](ir_cache/history_answer.py) | 在共享分页流程中实现批量读答案、校验所选 ID、返回答案原文并继承证据 |
+| [history_answer_prompt.py](ir_cache/history_answer_prompt.py) | 读答案模式的英文同义判据、最终选择格式和末页提示 |
 | `documents.py` | 文档 ID 到原始文件的映射，不复制正文 |
 | `store.py` | SQLite 持久化、向量检索、提交凭据 |
 | `lng.py` | 证据集合的直接包含关系图及增量维护 |
@@ -68,25 +106,16 @@ API Key 只从环境变量读取，不进入配置、缓存记录或 trace。默
 | `configuration.py` | 从实验配置组装模块，可替换 RAG 后端 |
 | `adapters/rise.py` | 复用现有 RISE 检索和工具，实现支持证据输出 |
 
-通过配置组装后使用：
+用 Python 调用上面创建的读答案配置，可以直接取得答案和所选历史条目的 ID。
 
 ```python
 from ir_cache.configuration import open_cache
 
-cache, rag = open_cache("configs/server214.example.json")
+cache, rag = open_cache("configs/answer.local.json")
 try:
-    result = cache.query("用户问题", rag, request_id="qa-0001")
-
-    # 外部 RAG 也可独立调用 put。
-    cache.put(
-        question="另一个用户问题",
-        answer="RAG 答案",
-        evidence=["实际文档 ID"],
-        rag_total_tokens=1234,
-    )
-
-    # 由实验编排主动调用，不在 put 中自动触发。
-    report = cache.compact(expand=True, workers=10, run_id="compact-0001")
+    result = cache.query("On what date was Project Atlas launched?", rag,
+                         request_id="atlas-date-001")
+    print(result.source, result.answer, result.helpful_history_question_ids)
 finally:
     cache.store.close()
 ```
@@ -110,24 +139,17 @@ class MyRAG:
 
 可以在 `trace` 中记录后端的逐次请求；只提供总 token 时，统计为 `external_usage`，不会虚构 HTTP 请求数。消耗未知时使用 `None`。
 
-回源必须返回非空的尽力回答和非空的真实证据文档 ID；资料不完整时应在回答中说明局限。RISE 适配器要求正常结束和轮次耗尽时均遵守此约定。`{"answer":null}` 只用于 cache 检索阶段表示需要回源，不是回源结果或单独的缓存类型。
+回源后端须返回非空答案和至少一个有效的证据文档 ID。RISE 适配器在正常结束和轮次耗尽时都使用这份约定。入库时复用查询向量，避免为同一问题再次请求 embedding。
 
-## 已固定的行为
+## 证据复用模式
 
-1. 查询先生成向量，按可选阈值筛选并取最多 60 条，固定本次候选快照。默认每页 10 条，最多六页，首轮直接显示第一页的问题 ID 和问题。
-2. `read_evidence(question_ids)` 完整读取原文，合并重复文档。每篇文档的关联问题只来自当前工具参数。会话中已经读过的正文不再重复返回，但保留文档引用及本次关联问题。
-3. 最后一页撤下 `next_page` 工具，并注入提示。候选不足 60 条时按实际页数结束；最后一页仍可继续读证据。
-4. 成功输出为 `{"answer":"...","helpful_history_question_ids":["实际读取并有帮助的问题ID"]}`，未命中为 `{"answer":null}`，失败不输出有用 ID。看到第二页后，成功答案必须附实际支持答案的 `evidence` 文档 ID；程序检查这些 ID 确实已读。
-5. LLM 提前拒答而仍有下一页时，程序继续展示下一页。没有下一页、无法获得更多相关证据且仍不能回答时，才正常回退。无候选时直接回退。
-6. **第一页成功不 put；实际展示第二页后成功则 put；调用 RAG 返回有效结果后也 put。** 回源结果可以没有完整答案，但必须包含真实的支持或部分相关文档 ID；后端执行失败或返回空证据时不入库。
-7. 查询向量可直接复用于这条问题的 put，避免重复 embedding 调用；trace 记录复用关系。
-8. 不可用的模型输出重试当前轮，最多三次，即初次加三次共四次。先校验整轮输出，再执行工具，已成功的工具结果不会因为之后的模型错误而重做。Cache 耗尽重试后回退 RAG；LNG 保存断点、停止派发新请求且不提交本轮物理删除；RISE 对应 QA 失败。
+将 `reuse_mode` 设为 `evidence` 时，模型通过 `read_evidence(question_ids)` 阅读同义问题关联的文档，并根据正文生成答案。工具合并重复文档，已显示过的正文保留文档引用和本次关联问题。
 
-LLM 对“问题等价”“证据相关”“证据足以支持答案”的语义判断仍需要实验评估，结构校验不能替代这部分判断。
+成功时模型返回 `answer` 和 `helpful_history_question_ids`。程序要求至少读过一篇证据，且有用问题 ID 必须来自已经读取的历史问题。实际展示第二页后，成功结果还必须附非空的 `evidence`，其中每个 ID 均须属于已读文档。仍无法作答时模型返回 `{"answer":null}`。两种模式都支持自动翻至下一页，以及对无效模型输出重试当前轮，最多三次重试。
 
 ## LNG 维护和去重
 
-一个节点代表一个规范化、非空的证据 ID 集合。边表示直接严格包含关系；一度扩展包含入邻居和出邻居。
+LNG 按证据组织历史问题。一个节点代表一个规范化、非空的证据 ID 集合，多道问题可以挂在同一节点上。边表示两个集合之间的直接严格包含关系。`node` 模式在同一节点内部判断问题是否同义。`one-hop` 还比较直接相连且证据恰好相差一篇的节点。两种方式都由调用方显式启动。[LNG 去重与调度设计](docs/edge_compaction.md)
 
 已有证据组合新增问题时，只更新问题挂载。新证据组合通过集合大小分桶和文档倒排表缩小检查范围，寻找最大真子集和最小真超集。问题删空节点后，利用局部父子节点与全图可达性修复边，避免菱形图产生多余的传递边。
 
@@ -135,11 +157,11 @@ LLM 对“问题等价”“证据相关”“证据足以支持答案”的语�
 
 一条边的两个端点内部任务完成后，该边即可加入公共并发池，不等待所有节点。边只处理一次，不额外添加两度比较；空端点边正常跳过。公共池默认 10，并优先调度问题数较多的就绪请求。关联边可以并发；可能影响在途快照的删除暂缓，收到结果后合并语义组再选两条。
 
-LLM 返回整数短编号同义组，程序校验、展开完整成员、按冻结频次计算当前组排名。每组保留两条，保持原证据不变。统计含入库和成功 Cache 有用归因；窗口 W=200。最终全部任务完成后，SQLite 一次提交删除、FIFO 清理和恢复凭据，再更新 LNG。
+模型返回同义成员的编号，程序校验后按冻结的使用频次排名。**公开分支的近期窗口为 200 次使用事件，每个同义组最多保留 2 条。** 使用事件包含入库和被查询实际采用。最近的 BRIGHT 218 题实验使用了窗口 400、每组保留 1 条的配置。公开分支的取值见 [scoring.py](ir_cache/scoring.py)。全部任务完成后，SQLite 一次提交删除、FIFO 清理和恢复凭据，再更新内存中的 LNG。
 
 ```bash
-python3 -m ir_cache --config configs/local.example.json compact --mode node --run-id node-001
-python3 -m ir_cache --config configs/local.example.json compact --mode one-hop --workers 10 --run-id hop-001
+python3 -m ir_cache --config configs/answer.local.json compact --mode node --run-id node-001
+python3 -m ir_cache --config configs/answer.local.json compact --mode one-hop --workers 10 --run-id hop-001
 ```
 
 每次只执行一轮，不自动迭代到收敛。瘦身安排在实验阶段之间，期间暂停新的 query 和 put。当前一个缓存数据库由一个进程/实例管理；并行发生在公共池中的 LLM 请求，不是多个进程共同修改缓存。
@@ -148,7 +170,7 @@ SQLite 保存条目和向量；LNG 为内存派生结构，启动时从条目重
 
 ## RISE 接入
 
-适配参照用户仓库 [baseline_RISE-BM25](https://github.com/oahnuyz/baseline_RISE-BM25/tree/26fecbc14774b88b8a8a8cff1170041b3f1da2e3)。不复制、不修改服务器仓库；运行时导入其 `retrieval.py`、`tools.py` 和原始 RISE prompt。Linux 沙箱实现依据该仓库的 `adapters/experiment/runtime.py`，使用相同的 bubblewrap 挂载方式。
+需要真实回源时，适配器从指定的 RISE 仓库导入 `retrieval.py`、`tools.py` 和原始提示词，沿用其 Linux bubblewrap 沙箱。[适配所用的 RISE 版本](https://github.com/oahnuyz/baseline_RISE-BM25/tree/26fecbc14774b88b8a8a8cff1170041b3f1da2e3)
 
 复用文档级 BM25、每子查询 top-1000、top-10 预览、100 字符片段、累积检索工作区、原始 read 与 bash 工具。按当前实验约定使用 100 次正常决策轮、可选一次强制最终回答，温度为 0；保留 3600 秒限制、level0 完整历史和单次输出上限 32000。历史 500 QA trace 使用的温度为 0.7，复用其结果时需保留这一配置差异。
 
@@ -161,17 +183,7 @@ SQLite 保存条目和向量；LNG 为内存派生结构，启动时从条目重
 
 证据路径必须属于已检索工作区并能映射回原始文档 ID。此检查能排除未知路径，不能机械证明 LLM 引用的内容确实支持答案；尤其 bash 可以以多种方式读取文本，不能把“文件已检索”当成“内容已被充分阅读”。
 
-服务器运行需要现有 RISE Python 环境、`bwrap` 和 `rg`。默认配置使用 `/home/ZhangYunhao/rise/.venv` 对应的依赖环境，命令示例在项目迁移到服务器后执行：
-
-```bash
-export IR_CACHE_API_KEY='<你的 API Key>'
-/home/ZhangYunhao/rise/.venv/bin/python -m ir_cache \
-  --config configs/server214.example.json query '用户问题' --request-id qa-0001
-```
-
-配置中的文档清单、语料和索引路径已经只读核查。`documents.jsonl` 的 `path` 相对于 prepared 目录，已含 `corpus/`。RISE 原生 `load_index()` 使用当前 `index/` 下的文件，不依赖 `meta.json` 中过期的构建路径。
-
-本地开发阶段没有执行服务器完整 RISE QA 或正式实验。已只读确认现有 RISE 虚拟环境、`/usr/bin/bwrap` 和 `/home/ZhangYunhao/rise/tools/rg` 存在，服务器配置已采用该 `rg` 路径；完整运行环境仍需在服务器联调时验证。
+在 Linux 上接入时，需要 RISE 的 Python 环境、`bwrap` 和 `rg`。参考 [服务器配置示例](configs/server214.example.json)，将文档清单、RISE 仓库、索引和 `rg` 路径改为本机位置，并显式设置所需的 `cache.reuse_mode`。如需回放已有 baseline，可配置 [ReferenceBackend](ir_cache/adapters/reference.py)。它核对原问题和兼容性标识后返回保存的答案、证据、评分与成本。
 
 ## Trace、计时和恢复
 
