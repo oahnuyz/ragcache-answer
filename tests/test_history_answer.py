@@ -88,13 +88,58 @@ class HistoryAnswerTests(unittest.TestCase):
         self.assertEqual(state["read_question_ids"], ["a", "b"])
         self.assertEqual(result.helpful_history_question_ids, ("a",))
 
-    def test_rejected_batch_cannot_be_selected_after_continuing(self):
+    def test_can_select_earlier_batch_after_continuing(self):
         transport = ScriptedTransport([read_answers("a"), completion(calls=[("next_page", {})]),
-                                       select("a"), read_answers("b", "c"), select("a"), select("c")])
+                                       read_answers("b", "c"), select("a")])
         _, result = self.query(transport)
-        self.assertEqual((result.answer, result.evidence), ("Third answer.", ("doc-A", "doc-B")))
-        self.assertEqual(result.helpful_history_question_ids, ("c",))
+        self.assertEqual((result.answer, result.pages_viewed, result.evidence),
+                         ("First answer.", 2, ("doc-A",)))
+        self.assertEqual(result.helpful_history_question_ids, ("a",))
+        self.assertEqual(len(transport.chats), 4)
         self.assertFalse(self.docs.reads)
+
+    def test_can_select_previously_read_answer_on_final_page_without_retry(self):
+        transport = ScriptedTransport([read_answers("a", "b"), completion(calls=[("next_page", {})]),
+                                       select("b")])
+        _, result = self.query(transport)
+        self.assertEqual((result.answer, result.pages_viewed, result.evidence),
+                         (self.saved_answer, 2, ("doc-B",)))
+        self.assertEqual(result.helpful_history_question_ids, ("b",))
+        self.assertEqual(len(transport.chats), 3)
+        self.assertEqual([t["function"]["name"] for t in transport.chats[-1]["tools"]], ["read_answer"])
+
+    def test_can_select_answer_from_first_batch_on_same_page(self):
+        transport = ScriptedTransport([read_answers("a"), read_answers("b"), select("a")])
+        _, result = self.query(transport)
+        self.assertEqual((result.answer, result.pages_viewed, result.evidence), ("First answer.", 1, ()))
+        self.assertEqual(result.helpful_history_question_ids, ("a",))
+        self.assertEqual(len(transport.chats), 3)
+
+    def test_empty_answers_never_become_selectable(self):
+        advance = completion(calls=[("next_page", {})])
+        responses = [advance, read_answers("a", "d"), select("d"), advance,
+                     select("d"), read_answers("e"), select("e"), select("a")]
+        transport = ScriptedTransport(responses)
+        cache, result = self.query(transport, pages=3)
+        self.assertEqual(result.answer, "First answer.")
+        trace = cache._trace("queries", "query")
+        state = trace.load("cache_state")
+        self.assertEqual(state["read_question_ids"], ["a"])
+        self.assertEqual(state["inspected_answer_ids"], ["a", "d", "e"])
+        rejections = [event["error"] for event in trace.events
+                      if event["event"] == "api_decision" and event["accepted"] is False]
+        self.assertEqual(rejections, ["InvalidOutput: Select only a non-empty stored answer you have read"] * 3)
+        self.assertFalse(self.docs.reads)
+
+    def test_cannot_read_same_answer_again_after_turning_page(self):
+        advance = completion(calls=[("next_page", {})])
+        transport = ScriptedTransport([read_answers("a"), advance, read_answers("a", "c"), select("a")])
+        cache, result = self.query(transport)
+        self.assertEqual(result.helpful_history_question_ids, ("a",))
+        self.assertEqual(transport.chats[-2], transport.chats[-1])
+        state = cache._trace("queries", "query").load("cache_state")
+        self.assertEqual(state["read_question_ids"], ["a"])
+        self.assertEqual(state["inspected_answer_ids"], ["a"])
 
     def test_exhaustion_and_missing_answers_replay_baseline(self):
         record = dict(question="current", identity={"version": 1}, answer="RISE answer", evidence=["doc-A"],

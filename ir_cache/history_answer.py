@@ -27,10 +27,6 @@ class HistoryAnswerAgent(CacheAgent):
         "name": "next_page", "description": "View the next page of candidate question IDs and texts.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
 
-    def _next_page(self, state: dict) -> dict:
-        state["eligible_batch_ids"] = []
-        return super()._next_page(state)
-
     @staticmethod
     def _displayed_entries(state):
         return {row["id"]: row for row in state["candidates"][:state["shown"]]}
@@ -46,7 +42,6 @@ class HistoryAnswerAgent(CacheAgent):
             else:
                 answer = None
             answers.append({"question_id": question_id, "answer": answer})
-        state["eligible_batch_ids"] = available
         state["read_question_ids"].extend(available)
         state.setdefault("inspected_answer_ids", []).extend(question_ids)
         return {"answers": answers}
@@ -73,8 +68,8 @@ class HistoryAnswerAgent(CacheAgent):
         question_id = data["selected_question_id"]
         if question_id is None:
             return {"kind": "final", "answer": None, "evidence": []}
-        if not isinstance(question_id, str) or question_id not in state["eligible_batch_ids"]:
-            raise InvalidOutput("Select only a stored answer you have read and have not discarded")
+        if not isinstance(question_id, str) or question_id not in state["read_question_ids"]:
+            raise InvalidOutput("Select only a non-empty stored answer you have read")
         row = self._displayed_entries(state)[question_id]
         return {"kind": "final", "answer": row["answer"],
                 "evidence": list(row["evidence"]) if state["pages"] >= 2 else [],
