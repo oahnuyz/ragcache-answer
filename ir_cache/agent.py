@@ -137,7 +137,7 @@ class CacheAgent:
                 trace.emit("tool", stage="cache", call=call, output=output)
                 trace.save("cache_state", state)
 
-            specs = [self.read_tool] + ([self.next_tool] if self._has_next(state) else [])
+            specs = self._tools(state)
             message, decision = self.client.chat(
                 state["messages"], specs, lambda m: self._validate(m, state),
                 trace=trace, stage="cache_llm", retries=3,
@@ -158,6 +158,9 @@ class CacheAgent:
         outcome = state["outcome"]
         return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"],
                             tuple(outcome.get("helpful_history_question_ids", [])))
+
+    def _tools(self, state: dict) -> list[dict]:
+        return [self.read_tool] + ([self.next_tool] if self._has_next(state) else [])
 
     def _has_next(self, state: dict) -> bool:
         return state["shown"] < len(state["candidates"])

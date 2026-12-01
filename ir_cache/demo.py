@@ -43,7 +43,11 @@ class DemoTransport:
         elif messages[-1]["role"] == "tool":
             read = json.loads(messages[-1]["content"])
             selected = next((row["question_id"] for row in read["answers"] if row["answer"]), None)
-            message = {"role": "assistant", "content": json.dumps({"selected_question_id": selected})}
+            name = "select_answer" if selected is not None else "no_reusable_answer"
+            args = {"question_id": selected} if selected is not None else {}
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "demo_finish", "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args)}}]}
         else:
             page = json.loads(messages[-1]["content"])
             ids = [row["id"] for row in page["questions"] if "owner" not in row["question"].lower()]

@@ -2,15 +2,9 @@
 from __future__ import annotations
 
 from . import history_answer_prompt
-from .agent import CacheAgent, cache_answer_object, tool_calls
+from .agent import CacheAgent, tool_calls
 from .models import InvalidOutput, unique_ids
 from .trace import Trace
-
-
-def _selection_object(pairs):
-    if len(pairs) != 1 or pairs[0][0] != "selected_question_id":
-        raise InvalidOutput("Return exactly one selected_question_id field")
-    return dict(pairs)
 
 
 class HistoryAnswerAgent(CacheAgent):
@@ -19,17 +13,42 @@ class HistoryAnswerAgent(CacheAgent):
     last_page_instruction = history_answer_prompt.LAST_PAGE
     read_tool = {"type": "function", "function": {
         "name": "read_answer",
-        "description": "Read stored answers in one batch. Include only displayed questions individually confirmed equivalent to the user's question.",
+        "description": "Read stored answers in one batch. Include only unread displayed questions individually confirmed equivalent to the user's question. Call alone, never with another tool, and never with an empty list.",
         "parameters": {"type": "object", "properties": {
             "question_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True}},
             "required": ["question_ids"], "additionalProperties": False}}}
     next_tool = {"type": "function", "function": {
-        "name": "next_page", "description": "View the next page of candidate question IDs and texts.",
+        "name": "next_page", "description": "View the next page of candidate question IDs and texts. Call alone when no displayed candidate is reusable yet.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
+    select_tool = {"type": "function", "function": {
+        "name": "select_answer",
+        "description": "Finish searching and reuse the stored answer of one previously read non-empty candidate question exactly as stored.",
+        "parameters": {"type": "object", "properties": {"question_id": {"type": "string"}},
+                       "required": ["question_id"], "additionalProperties": False}}}
+    no_reusable_tool = {"type": "function", "function": {
+        "name": "no_reusable_answer",
+        "description": "Finish searching on the last available page when no displayed candidate has a reusable stored answer.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
 
     @staticmethod
     def _displayed_entries(state):
         return {row["id"]: row for row in state["candidates"][:state["shown"]]}
+
+    def _unread_ids(self, state: dict) -> set[str]:
+        return self._displayed_entries(state).keys() - set(state.get("inspected_answer_ids", []))
+
+    def _tools(self, state: dict) -> list[dict]:
+        tools = []
+        has_next = self._has_next(state)
+        if self._unread_ids(state):
+            tools.append(self.read_tool)
+        if has_next:
+            tools.append(self.next_tool)
+        if state["read_question_ids"]:
+            tools.append(self.select_tool)
+        if not has_next:
+            tools.append(self.no_reusable_tool)
+        return tools
 
     def _read(self, state: dict, question_ids: list[str], trace: Trace) -> dict:
         displayed = self._displayed_entries(state)
@@ -47,30 +66,28 @@ class HistoryAnswerAgent(CacheAgent):
         return {"answers": answers}
 
     def _validate(self, message: dict, state: dict) -> dict:
-        allowed = {"read_answer", "next_page"} if self._has_next(state) else {"read_answer"}
+        allowed = {tool["function"]["name"] for tool in self._tools(state)}
         calls = tool_calls(message, allowed)
-        if calls:
-            if len(calls) != 1:
-                raise InvalidOutput("Inspect one batch of answers or one page at a time")
-            call = calls[0]
-            if call["name"] == "read_answer":
-                if set(call["args"]) != {"question_ids"}:
-                    raise InvalidOutput("read_answer takes only question_ids")
-                unread = self._displayed_entries(state).keys() - set(state.get("inspected_answer_ids", []))
-                unique_ids(call["args"]["question_ids"], unread)
-            elif call["args"]:
-                raise InvalidOutput("next_page takes no arguments")
+        if len(calls) != 1:
+            raise InvalidOutput("Call exactly one available tool at a time")
+        name, args = calls[0]["name"], calls[0]["args"]
+        if name == "read_answer":
+            if set(args) != {"question_ids"}:
+                raise InvalidOutput("read_answer takes only question_ids")
+            unique_ids(args["question_ids"], self._unread_ids(state))
             return {"kind": "tools", "calls": calls}
-
-        data = cache_answer_object(message, ("selected_question_id",), object_pairs_hook=_selection_object)
-        if not isinstance(data, dict):
-            raise InvalidOutput("Expected a selection object")
-        question_id = data["selected_question_id"]
-        if question_id is None:
-            return {"kind": "final", "answer": None, "evidence": []}
-        if not isinstance(question_id, str) or question_id not in state["read_question_ids"]:
-            raise InvalidOutput("Select only a non-empty stored answer you have read")
-        row = self._displayed_entries(state)[question_id]
-        return {"kind": "final", "answer": row["answer"],
-                "evidence": list(row["evidence"]) if state["pages"] >= 2 else [],
-                "helpful_history_question_ids": [question_id]}
+        if name == "select_answer":
+            if set(args) != {"question_id"}:
+                raise InvalidOutput("select_answer takes only question_id")
+            question_id = args["question_id"]
+            if not isinstance(question_id, str) or question_id not in state["read_question_ids"]:
+                raise InvalidOutput("Select only a non-empty stored answer you have read")
+            row = self._displayed_entries(state)[question_id]
+            return {"kind": "final", "answer": row["answer"],
+                    "evidence": list(row["evidence"]) if state["pages"] >= 2 else [],
+                    "helpful_history_question_ids": [question_id]}
+        if args:
+            raise InvalidOutput(f"{name} takes no arguments")
+        if name == "next_page":
+            return {"kind": "tools", "calls": calls}
+        return {"kind": "final", "answer": None, "evidence": []}

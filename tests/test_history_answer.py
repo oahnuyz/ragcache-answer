@@ -16,7 +16,11 @@ def read_answers(*ids):
 
 
 def select(question_id):
-    return completion({"selected_question_id": question_id})
+    return completion(calls=[("select_answer", {"question_id": question_id})])
+
+
+def no_match():
+    return completion(calls=[("no_reusable_answer", {})])
 
 
 class HistoryAnswerTests(unittest.TestCase):
@@ -42,6 +46,10 @@ class HistoryAnswerTests(unittest.TestCase):
         cache = IRCache(self.store, self.docs, transport.client(), config=config, run_directory=self.root)
         return cache, cache.query("current", rag, request_id=request_id)
 
+    def assert_tools(self, transport, *expected):
+        self.assertEqual([{tool["function"]["name"] for tool in call["tools"]} for call in transport.chats],
+                         list(expected))
+
     def test_first_page_batch_returns_exactly_one_verbatim_answer(self):
         transport = ScriptedTransport([read_answers("a", "b"), select("b")])
         cache, result = self.query(transport)
@@ -51,7 +59,7 @@ class HistoryAnswerTests(unittest.TestCase):
         self.assertFalse(self.docs.reads)
         self.assertEqual(len(transport.chats), 2)
         first, second = transport.chats
-        self.assertEqual({t["function"]["name"] for t in first["tools"]}, {"read_answer", "next_page"})
+        self.assert_tools(transport, {"read_answer", "next_page"}, {"next_page", "select_answer"})
         page = json.loads(first["messages"][1]["content"])
         self.assertEqual(page["questions"], [{"id": "a", "question": "Question A?"},
                                              {"id": "b", "question": "Question B?"}])
@@ -64,7 +72,7 @@ class HistoryAnswerTests(unittest.TestCase):
         counts = self.store.usage.snapshot(self.store.entries)["counts"]
         self.assertEqual((counts["a"]["historical"], counts["b"]["historical"]), (1, 2))
         self.assertEqual(cache._trace("queries", "query").load("query_state")["configuration"]["prompt"],
-                         "ir-cache-bright-history-answer-v1-en")
+                         "ir-cache-bright-history-answer-v2-tools-en")
 
     def test_page_two_inherits_only_selected_entry_even_if_it_was_displayed_on_page_one(self):
         transport = ScriptedTransport([completion(calls=[("next_page", {})]), read_answers("c", "b", "d"),
@@ -106,7 +114,8 @@ class HistoryAnswerTests(unittest.TestCase):
                          (self.saved_answer, 2, ("doc-B",)))
         self.assertEqual(result.helpful_history_question_ids, ("b",))
         self.assertEqual(len(transport.chats), 3)
-        self.assertEqual([t["function"]["name"] for t in transport.chats[-1]["tools"]], ["read_answer"])
+        self.assert_tools(transport, {"read_answer", "next_page"}, {"next_page", "select_answer"},
+                          {"read_answer", "select_answer", "no_reusable_answer"})
 
     def test_can_select_answer_from_first_batch_on_same_page(self):
         transport = ScriptedTransport([read_answers("a"), read_answers("b"), select("a")])
@@ -114,6 +123,8 @@ class HistoryAnswerTests(unittest.TestCase):
         self.assertEqual((result.answer, result.pages_viewed, result.evidence), ("First answer.", 1, ()))
         self.assertEqual(result.helpful_history_question_ids, ("a",))
         self.assertEqual(len(transport.chats), 3)
+        self.assert_tools(transport, {"read_answer", "next_page"}, {"read_answer", "next_page", "select_answer"},
+                          {"next_page", "select_answer"})
 
     def test_empty_answers_never_become_selectable(self):
         advance = completion(calls=[("next_page", {})])
@@ -147,8 +158,8 @@ class HistoryAnswerTests(unittest.TestCase):
                       active_seconds=12)
         backend = ReferenceBackend({"current": record}, identity=record["identity"], fallback=None,
                                    documents=self.docs)
-        transport = ScriptedTransport([select(None), read_answers("d"), select(None),
-                                       read_answers("e"), select(None)])
+        advance = completion(calls=[("next_page", {})])
+        transport = ScriptedTransport([advance, read_answers("d"), advance, read_answers("e"), no_match()])
         _, result = self.query(transport, pages=3, rag=backend)
         self.assertEqual((result.source, result.answer, result.evidence), ("rag", "RISE answer", ("doc-A",)))
         self.assertEqual((result.pages_viewed, result.helpful_history_question_ids), (3, ()))
@@ -157,13 +168,48 @@ class HistoryAnswerTests(unittest.TestCase):
         for previous, qid in ((2, "d"), (4, "e")):
             payload = json.loads(transport.chats[previous]["messages"][-1]["content"])
             self.assertEqual(payload["answers"], [{"question_id": qid, "answer": None}])
-        self.assertEqual([t["function"]["name"] for t in transport.chats[-1]["tools"]], ["read_answer"])
+        self.assert_tools(transport, {"read_answer", "next_page"}, {"read_answer", "next_page"},
+                          {"read_answer", "next_page"}, {"read_answer", "no_reusable_answer"},
+                          {"read_answer", "no_reusable_answer"})
 
-    def test_selection_refuses_unread_id_forged_content_and_multiple_ids(self):
-        transport = ScriptedTransport([select("a"), read_answers("a", "b"), select(["a", "b"]),
-                                       completion(raw='{"selected_question_id":"a","selected_question_id":"b"}'),
-                                       completion({"selected_question_id": "a", "answer": "rewritten"}),
-                                       completion(raw='```json\n{"selected_question_id":"b"}\n```')])
+    def test_one_page_refusal_is_available_and_finishes_without_an_extra_request(self):
+        record = dict(question="current", identity={"version": 1}, answer="RISE answer", evidence=["doc-A"],
+                      score=3, total_tokens=1000, input_tokens=900, output_tokens=100, iterations=8,
+                      active_seconds=12)
+        backend = ReferenceBackend({"current": record}, identity=record["identity"], fallback=None,
+                                   documents=self.docs)
+        transport = ScriptedTransport([read_answers(), no_match()])
+        _, result = self.query(transport, pages=1, rag=backend)
+        self.assertEqual((result.source, result.pages_viewed), ("rag", 1))
+        self.assert_tools(transport, {"read_answer", "no_reusable_answer"}, {"read_answer", "no_reusable_answer"})
+
+    def test_reading_only_empty_answers_leaves_refusal_as_the_only_tool(self):
+        record = dict(question="current", identity={"version": 1}, answer="RISE answer", evidence=["doc-A"],
+                      score=3, total_tokens=1000, input_tokens=900, output_tokens=100, iterations=8,
+                      active_seconds=12)
+        backend = ReferenceBackend({"current": record}, identity=record["identity"], fallback=None,
+                                   documents=self.docs)
+        self.store.delete_many(("a", "b", "c"))
+        transport = ScriptedTransport([read_answers("d", "e"), select("e"), no_match()])
+        _, result = self.query(transport, pages=1, rag=backend)
+        self.assertEqual(result.source, "rag")
+        self.assert_tools(transport, {"read_answer", "no_reusable_answer"}, {"no_reusable_answer"},
+                          {"no_reusable_answer"})
+
+    def test_refuses_text_json_mixed_tools_and_early_refusal(self):
+        transport = ScriptedTransport([completion({"selected_question_id": None}), no_match(),
+                                       completion(calls=[("read_answer", {"question_ids": ["a"]}),
+                                                         ("next_page", {})]),
+                                       read_answers("a"), select("a")])
+        _, result = self.query(transport)
+        self.assertEqual(result.answer, "First answer.")
+        self.assertTrue(all(p == transport.chats[0] for p in transport.chats[:4]))
+
+    def test_selection_refuses_unread_ids_and_invalid_arguments(self):
+        transport = ScriptedTransport([read_answers("b"), select("a"), select(["a", "b"]),
+                                       completion(calls=[("select_answer", {"question_id": "b",
+                                                                             "answer": "rewritten"})]),
+                                       select("b")])
         _, result = self.query(transport)
         self.assertEqual(result.answer, self.saved_answer)
         self.assertTrue(all(p == transport.chats[-1] for p in transport.chats[-4:]))
