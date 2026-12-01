@@ -8,7 +8,6 @@ from dataclasses import asdict
 import hashlib
 import heapq
 import json
-import math
 import struct
 import time
 from uuid import uuid4
@@ -16,7 +15,7 @@ from uuid import uuid4
 from .compaction import CompactionFailed, CompactionResult, _fingerprint, validate_groups
 from .compaction_v4_planning import (
     REQUEST_LIMIT, THRESHOLD, balanced_chunks, cross_batches, node_components,
-    packed_messages, validate_packed_groups,
+    packed_messages, validate_packed_groups, VectorSimilarity,
 )
 from .models import InvalidOutput
 from .prompts import COMPACT_SYSTEM, PROMPT_VERSION
@@ -226,6 +225,7 @@ def _is_format_error(exc):
 class _Run:
     def __init__(self, store, graph, client, trace, configuration, state):
         self.store, self.graph, self.client, self.trace = store, graph, client, trace
+        self.similarity = VectorSimilarity(store.vectors)
         self.children = getattr(trace, '_compact_v4_children', {})
         trace._compact_v4_children = self.children
         if state is None:
@@ -259,16 +259,12 @@ class _Run:
         return _fingerprint({'revision': self.store.revision, 'vectors': vectors.hexdigest(),
                              'entries': [asdict(v) for _, v in sorted(self.store.entries.items())]})
 
-    def similar(self, left, right):
-        a, b = self.store.vectors[left], self.store.vectors[right]
-        return math.fsum(x * y for x, y in zip(a, b)) >= THRESHOLD
-
     def plan(self, graph, expand):
         tasks = {}
         nodes = {node: sorted(value.questions) for node, value in sorted(graph.nodes.items())}
         for node, ids in nodes.items():
             dependencies = []
-            for index, component in enumerate(node_components(ids, self.similar)):
+            for index, component in enumerate(node_components(ids, self.similarity.pairs)):
                 key = f'component:{node}:{index}'
                 dependencies.append(key)
                 if len(component) == 1:
@@ -406,11 +402,9 @@ class _Run:
         parts = self.proxies(task['parts'])
         roots = {p: self.classes.root(p) for part in parts for p in part}
 
-        def comparable(a, b):
-            return roots[a] != roots[b] and self.similar(a, b)
-
+        batches, oversized = cross_batches(parts, self.similarity.pairs, lambda a, b: roots[a] != roots[b])
         children = {}
-        for index, batch in enumerate(cross_batches(parts, comparable)):
+        for index, batch in enumerate(batches):
             child = _task(task['kind'].removesuffix('_plan'), task['nodes'])
             child['snapshot'] = self.snapshot(child, batch)
             children[f'{key}:part:{index:06d}'] = child
@@ -424,7 +418,7 @@ class _Run:
             return
         # Freeze sibling inputs together. Pending siblings lease their endpoints
         # until the full split comparison has finished, just like in-flight work.
-        self.update(new_tasks=children, tasks={key: {'status': 'waiting_children',
+        self.update(new_tasks=children, tasks={key: {'status': 'waiting_children', 'matrix_components': oversized,
                                                      'dependencies': task['dependencies'] + list(children)}})
         queue.expand(key, children)
 

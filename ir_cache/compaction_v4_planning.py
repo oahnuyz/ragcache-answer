@@ -3,6 +3,12 @@ from __future__ import annotations
 
 from itertools import combinations, product
 import json
+import math
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from .compaction import validate_groups
 from .models import InvalidOutput, json_content
@@ -12,9 +18,10 @@ THRESHOLD = 0.35
 REQUEST_LIMIT = 25
 PAIR_PART_LIMIT = 12
 
+_FLAT_RULE = "没有 partitions 时正常比较全部输入问题。"
 _PARTITION_RULE = (
     "如果输入包含 partitions，各分组内部已经处理过，已确认的同义问题只展示一个代表；\n"
-    "仅寻找跨分组的重复，不重复进行分组内部比较。没有 partitions 时正常比较全部输入问题。\n\n"
+    "仅寻找跨分组的重复，不重复进行分组内部比较。" + _FLAT_RULE + "\n\n"
 )
 _CORE = COMPACT_SYSTEM.split("\n只输出 JSON", 1)[0]
 _PACKED_RESULTS = """
@@ -25,9 +32,50 @@ _PACKED_RESULTS = """
 PACKED_FLAT_SYSTEM = _CORE.replace(_PARTITION_RULE, "") + """
 输入为 {"tasks":[{"task_id":1,"questions":[...]}]}，每个子任务相互独立。
 在该子任务的全部问题中寻找等价组。""" + _PACKED_RESULTS
-PACKED_PARTITIONED_SYSTEM = _CORE + """
+PACKED_PARTITIONED_SYSTEM = _CORE.replace(_FLAT_RULE, "") + """
 输入为 {"tasks":[{"task_id":1,"questions":[...],"partitions":[...]}]}，每个子任务相互独立。
 每个子任务的分组内部已处理，只找该子任务内跨分组的重复。""" + _PACKED_RESULTS
+
+
+class VectorSimilarity:
+    """Enumerate qualifying pairs with bounded float64 matrix products when available."""
+
+    TILE_SIZE = 256
+
+    def __init__(self, vectors, *, use_numpy=True):
+        self.vectors = vectors
+        self.numpy = np if use_numpy else None
+
+    def above(self, a, b):
+        return math.fsum(x * y for x, y in zip(self.vectors[a], self.vectors[b])) >= THRESHOLD
+
+    def pairs(self, left, right=None):
+        symmetric = right is None
+        right = left if symmetric else right
+        if not left or not right or (symmetric and len(left) < 2):
+            return
+        if self.numpy is None:
+            candidates = combinations(left, 2) if symmetric else product(left, right)
+            yield from ((a, b) for a, b in candidates if self.above(a, b))
+            return
+
+        array = self.numpy
+        x = array.asarray([self.vectors[i] for i in left], dtype=array.float64)
+        y = x if symmetric else array.asarray([self.vectors[i] for i in right], dtype=array.float64)
+        tile = self.TILE_SIZE
+        # BLAS and fsum can round differently. Recheck values within a
+        # conservative float64 error interval for these normalized inputs.
+        margin = 8 * array.finfo(array.float64).eps * max(1, x.shape[1])
+        for i in range(0, len(left), tile):
+            for j in range(i if symmetric else 0, len(right), tile):
+                scores = x[i:i + tile] @ y[j:j + tile].T
+                hits = scores >= THRESHOLD - margin
+                if symmetric and i == j:
+                    hits = array.triu(hits, 1)
+                for u, v in zip(*array.nonzero(hits)):
+                    a, b = left[i + u], right[j + v]
+                    if scores[u, v] > THRESHOLD + margin or self.above(a, b):
+                        yield a, b
 
 
 def balanced_chunks(ids, cap):
@@ -59,35 +107,37 @@ def connected_components(neighbors):
         yield component
 
 
-def node_components(ids, similar):
+def node_components(ids, pairs):
     neighbors = {entry: set() for entry in ids}
-    for left, right in combinations(ids, 2):
-        if similar(left, right):
-            neighbors[left].add(right)
-            neighbors[right].add(left)
+    for left, right in pairs(ids):
+        neighbors[left].add(right)
+        neighbors[right].add(left)
     return [sorted(component) for component in connected_components(neighbors)]
 
 
-def cross_batches(parts, similar):
+def cross_batches(parts, pairs, comparable):
     """Compare cross-partition pairs only, and cover every qualifying pair."""
     neighbors = {}
     for left, right in combinations(parts, 2):
-        for a, b in product(left, right):
-            if similar(a, b):
+        for a, b in pairs(left, right):
+            if comparable(a, b):
                 neighbors.setdefault(a, set()).add(b)
                 neighbors.setdefault(b, set()).add(a)
+    batches, oversized = [], 0
     for component in connected_components(dict(sorted(neighbors.items()))):
         local = [sorted(component.intersection(part)) for part in parts]
         local = [part for part in local if part]
         if len(component) <= REQUEST_LIMIT:
-            yield local
+            batches.append(local)
             continue
+        oversized += 1
         chunks = [balanced_chunks(part, PAIR_PART_LIMIT) for part in local]
         for left, right in combinations(chunks, 2):
             for a, b in product(left, right):
                 right_ids = set(b)
                 if any(neighbors[entry] & right_ids for entry in a):
-                    yield [a, b]
+                    batches.append([a, b])
+    return batches, oversized
 
 
 def packed_messages(snapshots):

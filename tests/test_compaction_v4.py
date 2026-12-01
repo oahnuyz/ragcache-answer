@@ -2,6 +2,7 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
+import random
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
@@ -12,11 +13,11 @@ from ir_cache import compaction_v4 as v4
 from ir_cache.compaction import CompactionFailed
 from ir_cache.compaction_v4_planning import (
     PACKED_FLAT_SYSTEM, PACKED_PARTITIONED_SYSTEM, THRESHOLD,
-    balanced_chunks, node_components, validate_packed_groups,
+    balanced_chunks, cross_batches, node_components, np, validate_packed_groups, VectorSimilarity,
 )
 from ir_cache.lng import LNG
-from ir_cache.models import InvalidOutput
-from ir_cache.prompts import COMPACT_SYSTEM
+from ir_cache.models import InvalidOutput, normalize
+from ir_cache.prompts import COMPACT_SYSTEM, PROMPT_VERSION
 from ir_cache.service import IRCache
 from ir_cache.store import CacheStore
 from ir_cache.trace import Trace
@@ -53,7 +54,7 @@ class PlanningTests(unittest.TestCase):
     def test_inclusive_threshold_transitive_component_and_balanced_chunks(self):
         scores = {('a', 'b'): THRESHOLD, ('b', 'c'): 0.9, ('c', 'd'): THRESHOLD - 0.00001}
         ids = ['a', 'b', 'c', 'd']
-        self.assertEqual(node_components(ids, lambda a, b: scores.get((a, b), 0) >= THRESHOLD),
+        self.assertEqual(node_components(ids, lambda _: (p for p, score in scores.items() if score >= THRESHOLD)),
                          [['a', 'b', 'c'], ['d']])
         for n, sizes in [(25, [25]), (26, [13, 13]), (52, [18, 17, 17]), (25, [9, 8, 8])]:
             cap = 12 if sizes == [9, 8, 8] else 25
@@ -67,7 +68,30 @@ class PlanningTests(unittest.TestCase):
         semantic = prefix.split('如果输入包含 partitions', 1)[0]
         self.assertTrue(PACKED_FLAT_SYSTEM.startswith(semantic + marker))
         self.assertNotIn('partitions', PACKED_FLAT_SYSTEM)
-        self.assertTrue(PACKED_PARTITIONED_SYSTEM.startswith(prefix + marker))
+        removed = '没有 partitions 时正常比较全部输入问题。'
+        self.assertTrue(PACKED_PARTITIONED_SYSTEM.startswith(prefix.replace(removed, '') + marker))
+        self.assertNotIn(removed, PACKED_PARTITIONED_SYSTEM)
+        self.assertEqual(PROMPT_VERSION, 'ir-cache-bright-v2-post-read-evidence-selection-en')
+        self.assertEqual(COMPACT_SYSTEM.splitlines()[0], '你是 RAGCache 的问题去重助手。')
+
+    @unittest.skipIf(np is None, 'NumPy is optional locally')
+    def test_numpy_and_fsum_match_in_node_and_cross_partition_planning(self):
+        rng = random.Random(313)
+        vectors = {str(i): normalize([rng.gauss(0, 1) for _ in range(9)]) for i in range(56)}
+        vectors['axis'] = [1.0] + [0.0] * 8
+        for name, cosine in [('below', math.nextafter(THRESHOLD, 0)), ('exact', THRESHOLD),
+                             ('above', math.nextafter(THRESHOLD, 1))]:
+            vectors[name] = [cosine, math.sqrt(1 - cosine * cosine)] + [0.0] * 7
+        fast, slow = VectorSimilarity(vectors), VectorSimilarity(vectors, use_numpy=False)
+        fast.TILE_SIZE = 7
+        ids = list(vectors)
+        self.assertEqual(set(fast.pairs(ids)), set(slow.pairs(ids)))
+        self.assertEqual(list(fast.pairs(['axis'], ['below', 'exact', 'above'])),
+                         [('axis', 'exact'), ('axis', 'above')])
+        self.assertEqual(node_components(ids, fast.pairs), node_components(ids, slow.pairs))
+        parts = [ids[:30], ids[30:-3], ids[-3:]]
+        distinct = lambda a, b: a != b
+        self.assertEqual(cross_batches(parts, fast.pairs, distinct), cross_batches(parts, slow.pairs, distinct))
 
     def test_strict_packed_shape_and_ownership(self):
         remaps = {1: ({'1': 1, '2': 2, '3': 3}, {'1': [0], '2': [0], '3': [1]}),
