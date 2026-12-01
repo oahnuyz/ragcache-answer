@@ -217,8 +217,17 @@ class IRCache:
             self.graph.remove(entry_id)
         trace.emit("delete", entry_id=entry_id)
 
-    def compact(self, *, expand: bool = True, workers: int = 10,
-                run_id: str | None = None, retry_failed: bool = False) -> CompactionResult:
+    def compact(self, *, expand: bool = True, workers: int | None = None,
+                run_id: str | None = None, retry_failed: bool = False,
+                algorithm: str = "fixed_edges_v3") -> CompactionResult:
+        """For v4, open this service on an independent writable copy of the initial store."""
         trace = self._trace("compactions", run_id or uuid4().hex)
-        return compact(self.store, self.graph, self.client, expand=expand, workers=workers, trace=trace,
-                       retry_failed=retry_failed)
+        if algorithm == "lng_v4":
+            from .compaction_v4 import compact as compact_v4, WORKERS
+            return compact_v4(self.store, self.graph, self.client, expand=expand,
+                              workers=WORKERS if workers is None else workers, trace=trace,
+                              retry_failed=retry_failed)
+        if algorithm != "fixed_edges_v3":
+            raise ValueError(f"Unknown compaction algorithm: {algorithm}")
+        return compact(self.store, self.graph, self.client, expand=expand,
+                       workers=10 if workers is None else workers, trace=trace, retry_failed=retry_failed)

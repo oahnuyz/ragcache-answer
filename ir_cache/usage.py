@@ -90,18 +90,19 @@ class UsageLedger:
         if changed:
             self._bump()
 
-    def snapshot(self, active_ids):
+    def snapshot(self, active_ids, *, window_size: int | None = None):
+        window_size = WINDOW_SIZE if window_size is None else window_size
         active = set(active_ids)
         fifo = [r[0] for r in self.db.execute("SELECT id FROM usage_fifo ORDER BY seq")]
         rows = {i: {"historical": h, "recent": r} for i, h, r in self.db.execute("SELECT * FROM usage_counts")}
         if active - rows.keys():
             raise ValueError("Usage initialization required for legacy entries")
         observed = Counter(fifo)
-        if len(fifo) > WINDOW_SIZE or set(fifo) - active or any(
+        if len(fifo) > window_size or set(fifo) - active or any(
                 r["recent"] != observed[i] or not 0 <= r["recent"] <= r["historical"]
                 for i, r in rows.items()) or any(rows[i]["historical"] < 1 for i in active):
             raise ValueError("Usage ledger/FIFO consistency failure")
-        return {"window_size": WINDOW_SIZE, "n": len(fifo), "fifo": fifo,
+        return {"window_size": window_size, "n": len(fifo), "fifo": fifo,
                 "counts": {i: rows[i] for i in sorted(active)}, "revision": self.revision}
 
     def initialize(self, events, *, provenance: dict):

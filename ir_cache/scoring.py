@@ -10,7 +10,9 @@ KAPPA_MIN = 80.0
 KAPPA_MAX = 160.0
 
 
-def rank_group(ids, snapshot: dict) -> dict:
+def rank_group(ids, snapshot: dict, *, window_size: int | None = None, keep: int | None = None) -> dict:
+    window_size = WINDOW_SIZE if window_size is None else window_size
+    keep = KEEP_COUNT if keep is None else keep
     ids = sorted(set(ids))
     if not ids:
         raise ValueError("Cannot rank an empty semantic group")
@@ -22,7 +24,7 @@ def rank_group(ids, snapshot: dict) -> dict:
         if type(h) is not int or type(r) is not int or not 0 <= r <= h or h < 1:
             raise ValueError("Invalid usage counters for entry: " + i)
     n = snapshot["n"]
-    if type(n) is not int or not 0 <= n <= WINDOW_SIZE:
+    if type(n) is not int or not 0 <= n <= window_size:
         raise ValueError("Invalid frozen window length")
     old = sum(counts[i]["historical"] - counts[i]["recent"] for i in ids)
     recent = sum(counts[i]["recent"] for i in ids)
@@ -44,6 +46,6 @@ def rank_group(ids, snapshot: dict) -> dict:
     else:
         raise ValueError("Nonempty group has no admission or helpful-use records")
     ranked = sorted(ids, key=lambda i: (-scores[i], -counts[i]["recent"], i))
-    return {"members": ids, "ranked": ranked, "retained": ranked[:KEEP_COUNT],
+    return {"members": ids, "ranked": ranked, "retained": ranked[:keep],
             "scores": scores, "p": p, "q": q, "D": divergence, "kappa": kappa,
             "recent_weight": weight, "mode": mode, "old_total": old, "recent_total": recent}
