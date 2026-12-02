@@ -10,7 +10,6 @@ try:
 except ImportError:
     np = None
 
-from .compaction import validate_groups
 from .models import InvalidOutput, json_content
 from .prompts import COMPACT_SYSTEM
 
@@ -35,6 +34,27 @@ PACKED_FLAT_SYSTEM = _CORE.replace(_PARTITION_RULE, "") + """
 PACKED_PARTITIONED_SYSTEM = _CORE.replace(_FLAT_RULE, "") + """
 输入为 {"tasks":[{"task_id":1,"questions":[...],"partitions":[...]}]}，每个子任务相互独立。
 每个子任务的分组内部已处理，只找该子任务内跨分组的重复。""" + _PACKED_RESULTS
+
+
+def validate_groups(message, mapping, partitions=None):
+    value = json_content(message)
+    if not isinstance(value, dict) or set(value) != {"equivalent_groups"}:
+        raise InvalidOutput("Expected only equivalent_groups")
+    groups = value["equivalent_groups"]
+    if not isinstance(groups, list):
+        raise InvalidOutput("equivalent_groups must be an array")
+    seen = set()
+    for group in groups:
+        if not isinstance(group, list) or len(group) < 2:
+            raise InvalidOutput("Each equivalence group needs at least two input IDs")
+        if any(type(i) is not int or str(i) not in mapping for i in group):
+            raise InvalidOutput("Use exact integer IDs from this request")
+        if len(set(group)) != len(group) or seen.intersection(group):
+            raise InvalidOutput("An ID cannot occur twice or in multiple groups")
+        if partitions and len(set().union(*(set(partitions[str(i)]) for i in group))) < 2:
+            raise InvalidOutput("Only cross-partition groups are requested")
+        seen.update(group)
+    return groups
 
 
 class VectorSimilarity:

@@ -5,12 +5,13 @@ from dataclasses import asdict
 import json
 import os
 
-from .demo import run_demo
+from .compaction import WORKERS
 from .configuration import open_cache
+from .demo import run_demo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="IR-Cache demo and RAG cache CLI")
+    parser = argparse.ArgumentParser(description="RAGCache command-line interface")
     parser.add_argument("--config", help="JSON configuration; paths are relative to this file")
     commands = parser.add_subparsers(dest="command", required=True)
     demo = commands.add_parser("demo", help="Small fixture corpus; no RISE or production data")
@@ -28,15 +29,15 @@ def main() -> None:
     put.add_argument("--id")
     compact = commands.add_parser("compact")
     compact.add_argument("--mode", choices=("node", "one-hop"), default="one-hop")
-    compact.add_argument("--workers", type=int, default=10)
+    compact.add_argument("--workers", type=int, choices=(WORKERS,), default=WORKERS)
     compact.add_argument("--run-id", help="Reuse to resume the same compaction")
     compact.add_argument("--retry-failed", action="store_true", help="Explicitly grant failed tasks one new initial+3 retry window")
     commands.add_parser("stats")
     args = parser.parse_args()
     if args.command == "demo":
-        key = os.environ.get("IR_CACHE_API_KEY", "")
+        key = os.environ.get("RAGCACHE_API_KEY", "")
         if args.live and not key:
-            parser.error("Set IR_CACHE_API_KEY for --live")
+            parser.error("Set RAGCACHE_API_KEY for --live")
         result = run_demo(args.directory, live=args.live, api_key=key, base_url=args.base_url)
     else:
         if not args.config:

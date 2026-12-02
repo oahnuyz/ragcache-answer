@@ -8,8 +8,7 @@ import time
 from uuid import uuid4
 
 from .agent import CacheAgent
-from .compaction import CompactionResult, compact
-from .history_answer import HistoryAnswerAgent
+from .compaction import WORKERS, CompactionResult, compact
 from .lng import LNG
 from .models import ModelClient, RetryExhausted
 from .store import CacheStore
@@ -26,18 +25,17 @@ class CacheConfig:
     max_candidates: int = 60
     page_size: int = 10
     similarity_threshold: float | None = None
-    reuse_mode: str = "history_answer"
 
     def __post_init__(self):
-        if not 1 <= self.max_candidates <= 60 or not 1 <= self.page_size <= 10:
-            raise ValueError("At most 60 candidates and 10 questions per page")
-        if self.max_candidates > self.page_size * 6:
-            raise ValueError("Candidate paging must fit in at most six pages")
+        if not 1 <= self.max_candidates <= 120 or not 1 <= self.page_size <= 10:
+            raise ValueError("At most 120 candidates and 10 questions per page")
+        if self.max_candidates > self.page_size * 12:
+            raise ValueError("Candidate paging must fit in at most twelve pages")
         if self.similarity_threshold is not None and not -1 <= self.similarity_threshold <= 1:
             raise ValueError("Cosine threshold must be in [-1, 1]")
 
 
-class IRCache:
+class RAGCache:
     """One owner per database. Schedule compact() between query workloads."""
 
     def __init__(self, store: CacheStore, documents: DocumentProvider, client: ModelClient,
@@ -46,12 +44,6 @@ class IRCache:
         self.documents = documents
         self.client = client
         self.config = config or CacheConfig()
-        if self.config.reuse_mode == "history_answer":
-            self._agent_type = HistoryAnswerAgent
-        elif self.config.reuse_mode == "evidence":
-            self._agent_type = CacheAgent
-        else:
-            raise ValueError("reuse_mode must be 'evidence' or 'history_answer'")
         self.run_directory = Path(run_directory) if run_directory is not None else None
         self.graph = LNG()
         for entry in store.entries.values():
@@ -101,7 +93,7 @@ class IRCache:
         request_id = request_id or uuid4().hex
         trace = self._trace("queries", request_id)
         configuration = {"cache": asdict(self.config), "model": asdict(self.client.config),
-                         "prompt": self._agent_type.prompt_version, "corpus_id": self.store.corpus_id,
+                         "prompt": CacheAgent.prompt_version, "corpus_id": self.store.corpus_id,
                          "implementation": implementation_signature()}
         state = trace.load("query_state") or {"question": question, "request_id": request_id,
                                                "configuration": configuration}
@@ -141,7 +133,7 @@ class IRCache:
             trace.save("query_state", state)
         if "cache_outcome" not in state:
             candidates = [CacheEntry(**{**r, "evidence": tuple(r["evidence"])}) for r in state["candidates"]]
-            agent = self._agent_type(self.client, self.documents, self.config.page_size)
+            agent = CacheAgent(self.client, self.config.page_size)
             with trace.span("cache_agent_wall"):
                 try:
                     outcome = agent.run(question, candidates, trace)
@@ -151,6 +143,7 @@ class IRCache:
                     state["cache_outcome"] = {"answer": None, "evidence": [], "pages_viewed": saved.get("pages", 0)}
                     trace.emit("cache_failed", error=str(exc))
             trace.save("query_state", state)
+
     def _execute_query(self, question: str, request_id: str, state: dict,
                        trace: Trace, rag: RAGBackend | None) -> None:
         # These two cache spans do not overlap each other or the backend call.
@@ -217,17 +210,9 @@ class IRCache:
             self.graph.remove(entry_id)
         trace.emit("delete", entry_id=entry_id)
 
-    def compact(self, *, expand: bool = True, workers: int | None = None,
-                run_id: str | None = None, retry_failed: bool = False,
-                algorithm: str = "fixed_edges_v3") -> CompactionResult:
-        """For v4, open this service on an independent writable copy of the initial store."""
+    def compact(self, *, expand: bool = True, workers: int = WORKERS,
+                run_id: str | None = None, retry_failed: bool = False) -> CompactionResult:
+        """Compact a writable store using LNG v4."""
         trace = self._trace("compactions", run_id or uuid4().hex)
-        if algorithm == "lng_v4":
-            from .compaction_v4 import compact as compact_v4, WORKERS
-            return compact_v4(self.store, self.graph, self.client, expand=expand,
-                              workers=WORKERS if workers is None else workers, trace=trace,
-                              retry_failed=retry_failed)
-        if algorithm != "fixed_edges_v3":
-            raise ValueError(f"Unknown compaction algorithm: {algorithm}")
         return compact(self.store, self.graph, self.client, expand=expand,
-                       workers=10 if workers is None else workers, trace=trace, retry_failed=retry_failed)
+                       workers=workers, trace=trace, retry_failed=retry_failed)

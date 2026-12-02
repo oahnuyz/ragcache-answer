@@ -3,14 +3,14 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ir-cache"
+name = "ragcache"
 version = "0.1.0"
-description = "A question-to-evidence cache for RAG systems"
+description = "Verbatim historical answer reuse and LNG v4 compaction for RAG systems"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
-ir-cache = "ir_cache.cli:main"
+ragcache = "ragcache.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["ir_cache*"]
+include = ["ragcache*"]

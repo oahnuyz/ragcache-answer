@@ -3,24 +3,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ir_cache.adapters.reference import ReferenceBackend
-from ir_cache.service import CacheConfig, IRCache
-from ir_cache.store import CacheStore
-from ir_cache.types import CacheEntry
-from tests.helpers import ScriptedTransport, completion
+from ragcache.adapters.reference import ReferenceBackend
+from ragcache.service import CacheConfig, RAGCache
+from ragcache.store import CacheStore
+from ragcache.types import CacheEntry
+from tests.helpers import ScriptedTransport, completion, no_match, read_answers, select
 from tests.test_cache import CountingDocuments
-
-
-def read_answers(*ids):
-    return completion(calls=[("read_answer", {"question_ids": list(ids)})])
-
-
-def select(question_id):
-    return completion(calls=[("select_answer", {"question_id": question_id})])
-
-
-def no_match():
-    return completion(calls=[("no_reusable_answer", {})])
 
 
 class HistoryAnswerTests(unittest.TestCase):
@@ -43,7 +31,7 @@ class HistoryAnswerTests(unittest.TestCase):
 
     def query(self, transport, *, pages=2, request_id="query", rag=None):
         config = CacheConfig(page_size=2, max_candidates=2 * pages)
-        cache = IRCache(self.store, self.docs, transport.client(), config=config, run_directory=self.root)
+        cache = RAGCache(self.store, self.docs, transport.client(), config=config, run_directory=self.root)
         return cache, cache.query("current", rag, request_id=request_id)
 
     def assert_tools(self, transport, *expected):
@@ -67,7 +55,7 @@ class HistoryAnswerTests(unittest.TestCase):
         self.assertEqual(payload, {"answers": [{"question_id": "a", "answer": "First answer."},
                                                {"question_id": "b", "answer": self.saved_answer}]})
         wire = json.dumps(transport.chats)
-        for hidden in ("read_evidence", "doc-A", "doc-B", "PRIVATE document body", "Third answer."):
+        for hidden in ("doc-A", "doc-B", "PRIVATE document body", "Third answer."):
             self.assertNotIn(hidden, wire)
         counts = self.store.usage.snapshot(self.store.entries)["counts"]
         self.assertEqual((counts["a"]["historical"], counts["b"]["historical"]), (1, 2))
@@ -219,7 +207,7 @@ class HistoryAnswerTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.query(first)
         with self.assertRaisesRegex(ValueError, "different question or configuration"):
-            IRCache(self.store, self.docs, first.client(), run_directory=self.root).query("current", request_id="query")
+            RAGCache(self.store, self.docs, first.client(), run_directory=self.root).query("current", request_id="query")
         resumed = ScriptedTransport([select("b")])
         _, result = self.query(resumed)
         completed = ScriptedTransport()

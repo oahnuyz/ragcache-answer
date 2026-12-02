@@ -9,7 +9,7 @@ from .adapters.reference import ReferenceBackend
 from .adapters.rise import RISEBackend, RISEConfig
 from .documents import FileDocumentProvider
 from .models import HTTPTransport, ModelClient, ModelConfig
-from .service import CacheConfig, IRCache
+from .service import CacheConfig, RAGCache
 from .store import CacheStore
 
 
@@ -21,7 +21,7 @@ def open_cache(config_path: str, *, require_key: bool = True):
         return str((path.parent / value).resolve())
 
     models = ModelConfig(**settings.get("models", {}))
-    key_variable = settings.get("api_key_env", "IR_CACHE_API_KEY")
+    key_variable = settings.get("api_key_env", "RAGCACHE_API_KEY")
     key = os.environ.get(key_variable, "")
     if require_key and not key:
         raise ValueError("Set the API key environment variable: " + key_variable)
@@ -31,7 +31,7 @@ def open_cache(config_path: str, *, require_key: bool = True):
         "model": models.embedding_model, "format": models.embedding_format, "dimensions": models.dimensions,
         "normalization": "l2", "text_prefix": ""})
     store.bind_corpus_manifest(documents.manifest_sha256)
-    cache = IRCache(store, documents, client, config=CacheConfig(**settings.get("cache", {})),
+    cache = RAGCache(store, documents, client, config=CacheConfig(**settings.get("cache", {})),
                     run_directory=resolve(settings["run_directory"]))
     rag = None
     if settings.get("rise"):

@@ -2,10 +2,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ir_cache.adapters.rise import RISEBackend, RISEConfig, final_answer_object
-from ir_cache.documents import FileDocumentProvider
-from ir_cache.models import InvalidOutput, RetryExhausted
-from ir_cache.trace import Trace
+from ragcache.adapters.rise import RISEBackend, RISEConfig, final_answer_object
+from ragcache.documents import FileDocumentProvider
+from ragcache.models import InvalidOutput, RetryExhausted
+from ragcache.trace import Trace
 from tests.helpers import ScriptedTransport, completion
 
 

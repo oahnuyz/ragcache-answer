@@ -3,11 +3,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ir_cache.documents import MemoryDocumentProvider
-from ir_cache.service import IRCache
-from ir_cache.store import CacheStore
-from ir_cache.trace import Trace
-from ir_cache.types import RAGAnswer
+from ragcache.documents import MemoryDocumentProvider
+from ragcache.service import RAGCache
+from ragcache.store import CacheStore
+from ragcache.trace import Trace
+from ragcache.types import RAGAnswer
 from tests.helpers import ScriptedTransport
 
 
@@ -34,7 +34,7 @@ class CacheMetricsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             store = CacheStore(Path(directory) / 'cache.db', corpus_id='test', embedding_identity={'model': 'test'})
-            cache = IRCache(store, MemoryDocumentProvider({'doc': 'text'}), ScriptedTransport().client())
+            cache = RAGCache(store, MemoryDocumentProvider({'doc': 'text'}), ScriptedTransport().client())
             try:
                 with patch('time.perf_counter', side_effect=lambda: clock[0]):
                     result = cache.query('question', Backend())
@@ -60,7 +60,6 @@ class CacheMetricsTests(unittest.TestCase):
             trace.emit('api_decision', call_id=call, accepted=accepted)
         trace.emit('span', stage='cache_lookup_wall', seconds=5)
         trace.emit('span', stage='cache_agent_wall', seconds=4)
-        trace.emit('span', stage='cache_document_read', seconds=1)
         trace.emit('span', stage='cache_finalize_wall', seconds=2)
         trace.emit('span', stage='put_wall', seconds=1)
         own = trace.summary()['cache']

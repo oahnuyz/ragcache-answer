@@ -2,7 +2,7 @@ from copy import deepcopy
 import json
 from threading import Lock
 
-from ir_cache.models import ModelClient, ModelConfig
+from ragcache.models import ModelClient, ModelConfig
 
 
 def completion(value=None, *, calls=None, raw=None, finish=None):
@@ -13,6 +13,18 @@ def completion(value=None, *, calls=None, raw=None, finish=None):
             for i, (name, args) in enumerate(calls)]
     return {"model": "test-chat", "choices": [{"message": message, "finish_reason": finish or ("tool_calls" if calls else "stop")}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+
+
+def read_answers(*ids):
+    return completion(calls=[("read_answer", {"question_ids": list(ids)})])
+
+
+def select(question_id):
+    return completion(calls=[("select_answer", {"question_id": question_id})])
+
+
+def no_match():
+    return completion(calls=[("no_reusable_answer", {})])
 
 
 class ScriptedTransport:

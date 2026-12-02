@@ -1,5 +1,5 @@
 {
-  "api_key_env": "IR_CACHE_API_KEY",
+  "api_key_env": "RAGCACHE_API_KEY",
   "models": {
     "base_url": "http://127.0.0.1:18081",
     "chat_model": "deepseek-v4-flash",

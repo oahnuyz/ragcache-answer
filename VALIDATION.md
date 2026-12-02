@@ -1,136 +1,14 @@
-# 开发验证记录
+# Validation
 
-## 冲突结果暂存与端点代表约束（2026-11-15）
+Run the offline suite from the checkout root.
 
-基于 `decff42`，仅修改去重结果应用时机和边请求的展示代表来源。边响应先持久化暂存，冲突期间不改变生效同义组、候选、映射或优先级；冲突解除后统一合并、按原规则选留并逻辑删除，再刷新待发边。同一响应的多个组整体暂存，关联响应一并结算，独立结果不受阻塞。边的每个端点只展示自己实际拥有的代表，完整已知组的隐藏成员映射仍保留。
-
-Git 追踪的主流程测试 **115 项全部通过**（其中41项去重专项）。运行时拦截 `socket.socket.connect` 和 `HTTPTransport.post`，禁止网络及真实模型请求。新增9项测试并改写原来的“冲突时提前合并”测试，覆盖：
-
-- 冲突期间生效同义组、待发请求完整快照与队列版本均不变；解除后刷新优先级。
-- 多个关联响应统一展开、完整组排名及一次逻辑删除，不合并旧删除清单。
-- 同一响应包含多个组时整份暂存，且不会把这些独立组误合成同义组。
-- 无关结果可以应用；暂存不会形成全局等待屏障。
-- 全组最高分成员来自第三节点时，仍选本端点最高分的合格成员，使用原得分公式与统计。
-- 真实调度路径的 A—B—C 固定样例中，B—C 只展示 B、C 的问题，不展示 A 的文本。
-- 跨端点已知组各自展示本地代表，优先级等于实际展示数量；两端全部已同义时正常跳过。
-- 邻边耗尽重试时保留暂存结果、原输入和预算；恢复只请求失败边，成功请求不重复。
-- 最新完整检查点不可用时，增量日志分别恢复“已接受未应用”和“已统一应用未提交数据库”两个中断位置，结果与费用不重复。
-
-既有大节点分块/最终合并、并发池、重试、检查点启动开销、边证据差过滤、使用统计和 baseline 回放回归均通过。Prompt、模型、评分/频次公式、窗口、分块阈值、保留数、并发与有限重试配置保持不变。没有启动真实 LNG、100QA、RISE 或评分，没有部署服务器、安装依赖或改写历史冻结数据。
-
-## 调度与检查点优化（2026-11-15）
-
-基于 `21c6b85`，仅调整通用 LNG 调度、持久化及边资格：批量初始跳过、有序增量日志加周期性完整检查点、依赖计数与展示数量优先堆、仅执行证据集合大小相差 1 的原始边。prompt、模型配置、频次公式、W=200、分块25、保留2条和初次加3次重试保持不变。没有启动真实去重或100QA实验，没有服务器部署和依赖安装。
-
-Git 追踪的主流程测试 **106 项全部通过**（包括32项去重专项）。执行中拦截 `socket.socket.connect` 和 `HTTPTransport.post`，禁止网络及真实模型请求。新增9项测试覆盖：
-
-- 证据差过滤保持节点内部任务，记录正常跳过原因。
-- 1,944个初始无需请求任务只触发一次首发前完整检查点；只在派发时构造完整请求。
-- 大任务优先依据隐藏同义成员后的实际展示数量。
-- 有冲突、尚未删除时，同义组合并也更新已有待发边的优先级。
-- 部分端点删除但端点未空时更新展示数量；数量不变时派发仍更新隐藏成员映射。
-- 最后完整检查点缺失时，从增量日志恢复成功任务及有限重试预算；成功请求不重复。
-- 增量序号不连续时拒绝恢复。
-
-同规模离线验证使用历史初始化冻结库的**临时副本**，保留真实条目、证据拓扑和H/R，传输完全替换为“无新重复”的固定模拟响应：
-
-| 项目 | 本地离线观测 |
-| --- | --- |
-| 输入条目 / 节点 / 原始边 / 任务 | 4,369 / 2,150 / 1,501 / 3,725 |
-| 按证据差过滤的边 | 907 |
-| 首次模拟派发前正常跳过项 | 2,851（1,944个无需比较项＋907条过滤边） |
-| 首次模拟派发前完整检查点 | 1次 |
-| `compact()` 调用到首次模拟派发 | 约0.696秒 |
-| 全流程完整检查点 | 17次 |
-| 模拟请求 / 真实模型请求 | 874 / 0 |
-| 本地完整模拟耗时 | 约4.553秒 |
-| 源初始化冻结库前后SHA256 | 均为 `aeccdea7cafea00a1563888752863113c41df892eba4ec56d7e76cb2eb6b9b33` |
-
-计时不包含临时副本建立、数据库加载或建图；也没有模型推理等待。该验证证明实际规模的启动保存次数和调度路径，不是新实验结果，不能把本地模拟时间与旧服务器真实模型实验直接当作加速比。模拟响应保留全部条目，不用于评价语义去重效果。临时数据库、trace及模拟结果完成后自动清理。
-
-## 本轮主流程重构（2026-11-13）
-
-修改前先归档主流程 Git 提交 `364739f`；修改前 51 项离线测试通过。没有启动新实验，没有调用真实模型服务，没有安装系统依赖或修改服务器。
-
-修改后 **97 项离线测试全部通过**。执行时同时拦截 `socket.socket.connect` 和 `HTTPTransport.post`，禁止网络及真实模型 HTTP 调用；固定样例 demo 也在临时目录内验证并自动清理。
-
-```bash
-python3 -B -m unittest tests.test_cache tests.test_cache_metrics tests.test_boundaries tests.test_compaction tests.test_lng tests.test_rise_adapter tests.test_usage tests.test_scoring tests.test_reference -v
+```sh
+python3 -m unittest discover
+python3 -m ragcache demo --directory /tmp/ragcache_demo_check
 ```
 
-本轮新增/更新覆盖：
+Use a fresh demo directory and remove it after checking the output. The demo reports a RAG-backed cold query, a Cache hit with a verbatim answer and LNG v4 compaction from five entries to two. Its two duplicate groups exercise the packed response envelope.
 
-- Cache 有用 ID 缺失、未读、重复、失败输出字段的严格校验与初次加三次重试；成功读取状态、共享文档归因、断点计数幂等。
-- 入库计数与条目事务、200 个 ID 的 FIFO、删除不补窗/不转移历史、重启恢复、历史导入校验及回滚。
-- p/q 组内归一化、D/κ 端点、全局 n、零分母回退、近期优先同分规则、冻结统计上重算新组。
-- 固定边遍历、孤立/单问题跳过、长节点不阻塞无关边、关联边并发与合并后选留、空端点不补两度比较。
-- 25 个一块、单次不限大小的最终合并、隐藏成员完整展开、每组保留两条、问题及证据不重写。
-- 公共请求池上限、大请求优先、退避释放槽位、相同输入有限重试、不自动重置耗尽窗口。
-- 成功任务/完整响应复用、条目和 usage 双 revision 冲突、最终提交后图更新中断恢复、无删除完成也幂等。
-- baseline 答案/评分/成本/耗时统一复用、Cache 命中不复用、缺失/不兼容真实回退、配置文件缺失路径、未知费用保留 null。
+Run the suite again in a Python environment with NumPy to exercise the vectorized path. The same scalar threshold tests run on a standard-library installation. Coverage includes paging through 12 pages, four-tool gating and answer selection, empty and malformed responses, usage and query resume, the Hasse graph, scalar and vectorized pruning, pack validation, WAL recovery, and the RISE and reference adapters.
 
-测试采用标准库与模拟传输，无依赖安装。未在历史冻结库上运行新流程，未执行日志补计、真实 RISE、线上去重或评分。这些测试不能替代真实模型语义准确性和吞吐验证。
-
-主流程 prompt 保留收紧版语义约束，改动范围为有用归因字段、同义组输出、短编号及跨分组说明。方案三单独保存于 `docs/frequency_scheme3_alternative.md`，当前不启用。
-
-以下为归档前已有的历史验证记录，仅用于追溯，不代表新按边方案的实际模型效果。
-
----
-
-# 开发验证记录
-
-验证范围是本地 demo 与适配接口，没有执行 51 万文档上的正式 RISE 问答实验。
-
-## 自动测试
-
-命令：`python3 -m unittest discover -v`
-
-结果：**41 项测试通过**。主要覆盖：
-
-- LNG 在多种插入、删除顺序下，与全量集合包含关系计算的 Hasse 图一致。
-- 菱形结构删除、证据组合复用、双向一度邻居和候选集合并行分组。
-- 第一页成功不入库、第二页成功入库、冷启动回退、五页上限与相似度筛选。
-- 文档全文读取、同会话去重及本次参数范围内的关联问题。
-- 不可用输出三次重试、失败后回退、失败请求 token 保留、已完成工具不重做。
-- 请求恢复、put 幂等、并行去重、删空中心跳过、去重保留原始证据集合。
-- 数据库删除已提交而图更新尚未完成时的恢复。
-- 未知 usage 与真实零消耗区分、外部 RAG 汇总 token、原始请求上下文快照。
-- RISE 同轮支持证据输出、路径映射、最终轮重试和强制最终回答路径。
-
-RISE 单元测试注入了模拟工具，不等同于完整原生 RISE 联调。
-
-## 本地真实模型冒烟测试
-
-API：`http://127.0.0.1:18081`。
-
-请求模型：`doubao-embedding-vision`、`deepseek-v4-flash`。
-
-响应版本：`doubao-embedding-vision-251215`、`deepseek-v4-flash-ga-260731`。
-
-核心源码指纹：`01c757fae87026a56221cfd63142c46e6a4f21bb8de5b8b0a291098d0e668c7e`。
-
-| 项目 | 观测结果 |
-| --- | --- |
-| embedding 协议 | `/v1/embeddings`，单条多模态文本输入，2048 维 |
-| 冷启动 | 调用样例 RAG 并保存一条 cache |
-| 后续问题 | Cache 第一页读取证据后成功回答 |
-| 回答 | `12 March 2025` |
-| LNG 瘦身 | 4 条记录减少到 2 条，保留两个不同问题 |
-| 去重失败批次 | 0 |
-| 命中问答已知 token | 2194，含查询 embedding 和两轮 Chat |
-| 去重已知 token | 468 |
-
-这里使用两篇固定样例文档。embedding、Cache 推理和 LNG 去重是真实模型调用，RAG 回退是明确标记的固定样例。该结果用于验证控制流程和 API 兼容性，不代表正式数据上的准确率或收益。
-
-完整结果及 trace 位于 `runs/final-live-smoke/`，摘要为 `runs/final-live-smoke/summary.json`。离线 CLI 冒烟测试输出位于 `runs/final-offline-smoke/`。
-
-## 服务器只读核验
-
-- SSH 连接成功。
-- `documents.jsonl` 与 `doc_ids.json` 均有 511,959 个唯一 ID，集合及排列顺序一致。
-- 抽查 6 篇文档，文件可读且 SHA256 匹配。
-- 现有 BM25 索引参数：`k1=1.5`、`b=0.75`，文档级索引。
-- 已确认 `/home/ZhangYunhao/rise/.venv/bin/python`、`/usr/bin/bwrap` 和 `/home/ZhangYunhao/rise/tools/rg` 存在。
-- 没有修改服务器代码、语料或索引，也没有安装系统依赖。
-
-后续需要在服务器上验证原生 RISE 全流程，再确定负载、相似度阈值、瘦身时机与正式实验口径。
+These checks use deterministic offline fixtures. To use a real model, supply your own gateway settings and, for RISE, a matching document manifest and index. See the [gateway protocol](README.md#model-gateway-protocol) and [adapter setup](README.md#rise-and-frozen-baselines).

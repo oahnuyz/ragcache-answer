@@ -124,18 +124,3 @@ class LNG:
 
     def snapshot(self, expand: bool) -> dict[str, set[str]]:
         return {center: self.candidates(center, expand) for center in sorted(self.nodes)}
-
-
-def parallel_groups(candidates: dict[str, set[str]]) -> list[list[str]]:
-    """Greedy coloring via question membership; preserve no original serial order."""
-    groups: list[list[str]] = []
-    question_groups: dict[str, set[int]] = defaultdict(set)
-    for center in sorted(candidates):
-        forbidden = set().union(*(question_groups[q] for q in candidates[center]))
-        group = next((i for i in range(len(groups)) if i not in forbidden), len(groups))
-        if group == len(groups):
-            groups.append([])
-        groups[group].append(center)
-        for question in candidates[center]:
-            question_groups[question].add(group)
-    return groups

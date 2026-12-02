@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ir_cache.store import CacheStore
-from ir_cache.types import CacheEntry
+from ragcache.store import CacheStore
+from ragcache.types import CacheEntry
 
 
 class UsageTests(unittest.TestCase):
@@ -28,20 +28,20 @@ class UsageTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.usage.record_helpful('q',['a'])
         self.assertEqual(self.snapshot(),s)
 
-    def test_window_200_evicts_ids_not_queries(self):
+    def test_window_400_evicts_ids_not_queries(self):
         self.add('a');self.add('b')
-        for j in range(110):self.store.usage.record_helpful(str(j),['a','b'])
-        s=self.snapshot();self.assertEqual(s['n'],200)
-        self.assertEqual(s['counts']['a'],{'historical':111,'recent':100})
-        self.assertEqual(s['counts']['b'],{'historical':111,'recent':100})
+        for j in range(210):self.store.usage.record_helpful(str(j),['a','b'])
+        s=self.snapshot();self.assertEqual(s['n'],400)
+        self.assertEqual(s['counts']['a'],{'historical':211,'recent':200})
+        self.assertEqual(s['counts']['b'],{'historical':211,'recent':200})
 
     def test_delete_purges_without_refill_or_transfer(self):
         self.add('a');self.add('b')
-        for j in range(210):self.store.usage.record_helpful(str(j),['a'])
+        for j in range(410):self.store.usage.record_helpful(str(j),['a'])
         self.store.delete_many(['a'])
         s=self.snapshot();self.assertEqual(s['n'],0)
         self.assertEqual(s['counts']['b'],{'historical':1,'recent':0})
-        self.assertEqual(self.store.db.execute('SELECT historical,recent FROM usage_counts WHERE id="a"').fetchone(),(211,0))
+        self.assertEqual(self.store.db.execute('SELECT historical,recent FROM usage_counts WHERE id="a"').fetchone(),(411,0))
         with self.assertRaises(ValueError):self.store.usage.record_helpful('deleted',['a'])
 
     def test_restart_preserves_counts_fifo_and_receipts(self):

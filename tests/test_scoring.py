@@ -1,6 +1,6 @@
 import unittest
 from copy import deepcopy
-from ir_cache.scoring import rank_group
+from ragcache.scoring import rank_group
 
 
 def snapshot(counts,n):return {'n':n,'counts':{k:{'historical':h,'recent':r} for k,(h,r) in counts.items()}}
@@ -8,17 +8,17 @@ def snapshot(counts,n):return {'n':n,'counts':{k:{'historical':h,'recent':r} for
 
 class ScoringTests(unittest.TestCase):
     def test_normalized_group_distributions_and_adaptive_weight(self):
-        s=snapshot({'a':(20,10),'b':(20,10)},200)
+        s=snapshot({'a':(20,10),'b':(20,10)},400)
         r=rank_group(['a','b'],s)
         self.assertEqual(r['p'],{'a':.5,'b':.5});self.assertEqual(r['q'],r['p'])
         self.assertEqual(r['D'],0);self.assertEqual(r['kappa'],160)
-        self.assertAlmostEqual(r['recent_weight'],200/360)
+        self.assertAlmostEqual(r['recent_weight'],400/560)
         self.assertAlmostEqual(sum(r['scores'].values()),1)
     def test_max_divergence_and_global_n(self):
-        s=snapshot({'a':(10,0),'b':(1,1)},200)
+        s=snapshot({'a':(10,0),'b':(1,1)},400)
         r=rank_group(['a','b'],s)
         self.assertEqual(r['D'],1);self.assertEqual(r['kappa'],80)
-        self.assertAlmostEqual(r['scores']['b'],200/280)
+        self.assertAlmostEqual(r['scores']['b'],400/480)
         self.assertEqual(r['ranked'][0],'b')
     def test_zero_denominator_fallbacks(self):
         old=rank_group(['a','b'],snapshot({'a':(10,0),'b':(20,0)},0))
@@ -27,12 +27,12 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(old['scores']['b'],2/3);self.assertAlmostEqual(new['scores']['b'],2/3)
     def test_ties_recent_then_stable_id(self):
         s=snapshot({'b':(1,1),'a':(1,1),'c':(1,1)},3)
-        self.assertEqual(rank_group(['c','b','a'],s)['retained'],['a','b'])
+        self.assertEqual(rank_group(['c','b','a'],s)['retained'],['a'])
         # Same p and q, hence same score, independent of group order.
         r=rank_group(['b','a'],snapshot({'a':(10,5),'b':(10,5)},10))
         self.assertEqual(r['ranked'],['a','b'])
     def test_invalid_counters_fail_closed(self):
-        for s in [snapshot({'a':(0,0)},0),snapshot({'a':(1,2)},2),snapshot({'a':(1,1)},0),snapshot({'a':(1,1)},201)]:
+        for s in [snapshot({'a':(0,0)},0),snapshot({'a':(1,2)},2),snapshot({'a':(1,1)},0),snapshot({'a':(1,1)},401)]:
             with self.subTest(s=s),self.assertRaises(ValueError):rank_group(['a'],s)
     def test_snapshot_is_frozen_but_new_group_recomputes_distribution(self):
         s=snapshot({'a':(11,1),'b':(2,2),'c':(100,0)},100);saved=deepcopy(s)

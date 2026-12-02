@@ -1,0 +1,36 @@
+# LNG v4 compaction design
+
+LNG v4 compares question texts in a graph of evidence sets. SQLite records the entry, normalized embedding and evidence IDs. Entries with identical evidence belong to one node, regardless of question semantics. The graph has Hasse cover edges among currently present sets. Node mode schedules comparisons within each node. One-hop mode additionally schedules cover edges for which the child adds exactly one evidence ID. The endpoints and their dependencies are fixed during a compaction run.
+
+## Comparison planning
+
+- **Within a node.** Build connected components from vector pairs with cosine at least 0.35. A component only defines which pairs are worth comparing. It does not establish semantic equivalence. Isolated entries require no model request. Split a component over 25 entries into balanced chunks, compare inside each, then plan any comparisons across chunks using their surviving local representatives.
+- **Across partitions.** A cross-node edge waits for both node barriers. A cross-chunk merge waits for all its chunk tasks. Filter cross-partition representative pairs at the same cosine threshold and build connected components of the resulting graph. For two partitions this is a bipartite graph. For an oversized component, split each partition into balanced blocks of at most 12. The matrix fallback includes only pairs of blocks that contain a qualifying cross-partition pair.
+- **Vector arithmetic.** `VectorSimilarity` uses stored normalized vectors. With NumPy, it computes float64 tiled dot products and checks scores near the boundary again with `math.fsum`, using a margin of `8 * eps * dimension`. Without NumPy, `math.fsum` implements the inclusive test for every candidate pair.
+
+## Packing and response validation
+
+The scheduler maintains two ready pools, one for flat node or chunk tasks and one for partitioned edge or merge tasks. A packed request never mixes the two pools. It contains at most 25 questions across all subtasks and combines only snapshots with disjoint `lease_nodes`. Snapshots use request-local integer question IDs and include the maps needed to expand a representative to the currently active members it stands for.
+
+A single task uses the verbatim `COMPACT_SYSTEM` prompt and expects an object such as `{"equivalent_groups":[[1,2]]}`. A pack has a `tasks` array and expects a `results` array with exactly one row for each task. For example, one response can accept an equivalence group in one task and return no groups in another.
+
+```json
+{"results":[{"task_id":1,"equivalent_groups":[[1,2]]},{"task_id":2,"equivalent_groups":[]}]}
+```
+
+The program validates the entire envelope before applying any subtask result. It rejects foreign or repeated IDs, malformed groups and groups that fail a cross-partition requirement. A format failure retries the identical packed payload once. If the second attempt also fails validation, the scheduler falls back to solo subtasks using their frozen inputs.
+
+Split siblings lease their endpoint nodes until settlement. Accepted edge results enter `pending_unions`. `settle()` applies connected results only when the nodes and dependent leases permit their combined application. Incremental union-find maintains settled classes. Retention uses the frozen usage ledger and the [group-local rank formula](../README.md#which-entry-survives). One entry survives each confirmed group.
+
+## State and recovery
+
+| Record | Use |
+|---|---|
+| `compact_state.json` | Configuration, input identity, initial graph/task plan, frozen usage, working state and journal sequence. Captured initially, every 1,000 transitions and at completion. |
+| `events.jsonl` | Application-level write-ahead journal and task diagnostics. Recovery validates run ID and sequence and replays transitions after the last snapshot. |
+| `tasks/<request-hash>/` | Per-request model payloads, decisions and accepted receipts bound to the frozen request fingerprint. |
+| SQLite `compaction_commits` | Commit receipt for physical deletion. Recovery after commit repairs the in-memory graph without issuing another model request. |
+
+Use the same `--run-id`, trace directory, database copy, option values and code revision to resume. The scheduler replays accepted receipts and can recover a compatible logged response that arrived before the receipt was written. If a task exhausts its retry budget, compaction keeps the checkpoints and the database transaction for deletion is withheld. Use `--retry-failed` to open a new retry window after resolving the failure. Compaction validates the database revision and usage snapshot before committing deletions.
+
+The runtime uses 30 workers, a 25-question request limit, a 400-ID recent-use window and one retained entry per confirmed group.

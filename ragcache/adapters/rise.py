@@ -163,7 +163,7 @@ class RISEBackend:
         trace.emit("rise_provenance", repository=USER_REPOSITORY, reference_commit=REFERENCE_COMMIT,
                    source_hashes=hashes, config=asdict(self.config),
                    overrides=["JSON answer and supporting paths", "three retries at last valid model round",
-                              "IR-Cache trace/checkpoints", "reasoning controls omitted"])
+                              "RAGCache trace/checkpoints", "reasoning controls omitted"])
         return functions, specs, prompts.RISE_SYSTEM_PROMPT
 
     def answer(self, question: str, *, trace: Trace) -> RAGAnswer:

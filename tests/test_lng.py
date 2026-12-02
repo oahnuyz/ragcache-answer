@@ -2,7 +2,7 @@ import itertools
 import random
 import unittest
 
-from ir_cache.lng import LNG, parallel_groups
+from ragcache.lng import LNG
 
 
 class LNGTests(unittest.TestCase):
@@ -60,12 +60,3 @@ class LNGTests(unittest.TestCase):
         graph.add("c", ["a", "b", "c"])
         self.assertEqual(graph.candidates(b, True), {"a", "b", "c"})
         self.assertEqual(graph.candidates(b, False), {"b"})
-
-    def test_groups_have_disjoint_candidate_ids(self):
-        candidates = {"a": {"1", "2"}, "b": {"2", "3"}, "c": {"4"}, "d": {"3", "4"}}
-        groups = parallel_groups(candidates)
-        self.assertEqual(sorted(itertools.chain.from_iterable(groups)), sorted(candidates))
-        for group in groups:
-            for a, b in itertools.combinations(group, 2):
-                self.assertFalse(candidates[a] & candidates[b])
-        self.assertEqual(groups[0], ["a", "c"])

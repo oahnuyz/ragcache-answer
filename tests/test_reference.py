@@ -3,13 +3,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ir_cache.adapters.reference import ReferenceBackend
-from ir_cache.documents import MemoryDocumentProvider
-from ir_cache.service import CacheConfig, IRCache
-from ir_cache.store import CacheStore
-from ir_cache.trace import Trace
-from ir_cache.types import CacheEntry, RAGAnswer
-from tests.helpers import ScriptedTransport, completion
+from ragcache.adapters.reference import ReferenceBackend
+from ragcache.documents import MemoryDocumentProvider
+from ragcache.service import RAGCache
+from ragcache.store import CacheStore
+from ragcache.trace import Trace
+from ragcache.types import CacheEntry, RAGAnswer
+from tests.helpers import ScriptedTransport, read_answers, select
 
 
 class ReferenceTests(unittest.TestCase):
@@ -57,10 +57,9 @@ class ReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store=CacheStore(Path(tmp)/'db',embedding_identity={},corpus_id='c')
             try:
-                store.put(CacheEntry('a','q',('d',)),[1,0])
-                transport=ScriptedTransport([completion(calls=[('read_evidence',{'question_ids':['a']})]),
-                     completion({'answer':'cache answer','helpful_history_question_ids':['a']})])
-                cache=IRCache(store,self.docs,transport.client(),config=CacheConfig(reuse_mode="evidence"))
+                store.put(CacheEntry('a','q',('d',),'cache answer'),[1,0])
+                transport=ScriptedTransport([read_answers('a'), select('a')])
+                cache=RAGCache(store,self.docs,transport.client())
                 r=cache.query('q',self.backend({'q':self.record}))
                 self.assertEqual(r.answer,'cache answer');self.assertEqual(r.rag_metadata,{})
                 self.assertEqual(r.metrics['known_total_tokens'],17);self.assertEqual(self.calls,0)
@@ -69,7 +68,7 @@ class ReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store=CacheStore(Path(tmp)/'db',embedding_identity={},corpus_id='c')
             try:
-                cache=IRCache(store,self.docs,ScriptedTransport().client())
+                cache=RAGCache(store,self.docs,ScriptedTransport().client())
                 r=cache.query('q',self.backend({'q':self.record}))
                 self.assertEqual(r.rag_metadata['score'],3)
                 self.assertEqual(r.metrics['known_total_tokens'],1003)
@@ -88,7 +87,7 @@ class ReferenceTests(unittest.TestCase):
     def test_configuration_missing_baseline_file_uses_configured_real_backend(self):
         import json
         from unittest.mock import patch
-        from ir_cache.configuration import open_cache
+        from ragcache.configuration import open_cache
         project=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             config={'models':{},'manifest':str(project/'examples/documents.jsonl'),
@@ -96,7 +95,7 @@ class ReferenceTests(unittest.TestCase):
                     'rise':{'repository':'unused','index_directory':'unused'},
                     'baseline':{'records':'missing.json','identity':self.identity}}
             path=Path(tmp)/'config.json';path.write_text(json.dumps(config))
-            with patch('ir_cache.configuration.RISEBackend',return_value=self.real):
+            with patch('ragcache.configuration.RISEBackend',return_value=self.real):
                 cache,backend=open_cache(str(path),require_key=False)
             try:
                 result=backend.answer('q',trace=Trace())
@@ -105,9 +104,10 @@ class ReferenceTests(unittest.TestCase):
             finally:cache.store.close()
 
     def test_offline_fixture_demo_includes_usage_and_new_compaction(self):
-        from ir_cache.demo import run_demo
+        from ragcache.demo import run_demo
         with tempfile.TemporaryDirectory() as tmp:
             result=run_demo(tmp)
         self.assertEqual(result['mode'],'offline_fixture')
-        self.assertEqual(result['compaction']['after'],3)
+        self.assertEqual((result['compaction']['before'], result['compaction']['after']), (5, 2))
+        self.assertEqual(result['compaction']['metrics']['packed_dispatches'], 1)
         self.assertEqual(len(result['cache_query']['helpful_history_question_ids']),1)

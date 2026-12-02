@@ -1,0 +1,30 @@
+{
+  "api_key_env": "RAGCACHE_API_KEY",
+  "models": {
+    "base_url": "http://127.0.0.1:18081",
+    "chat_model": "deepseek-v4-flash",
+    "embedding_model": "doubao-embedding-vision",
+    "temperature": 0.0,
+    "expected_chat_response_model": "deepseek-v4-flash-ga-260731",
+    "expected_embedding_response_model": "doubao-embedding-vision-251215",
+    "embedding_path": "/v1/embeddings",
+    "embedding_format": "multimodal"
+  },
+  "cache": {
+    "max_candidates": 60,
+    "page_size": 10,
+    "similarity_threshold": null
+  },
+  "manifest": "/path/to/prepared/documents.jsonl",
+  "corpus_id": "your-corpus-version",
+  "database": "../runs/rise/cache.sqlite3",
+  "run_directory": "../runs/rise",
+  "rise": {
+    "repository": "/path/to/baseline_RISE-BM25",
+    "index_directory": "/path/to/bm25-index",
+    "rg_binary": "/usr/bin/rg",
+    "max_turns": 100,
+    "wall_clock_seconds": 3600,
+    "coerce_final": true
+  }
+}

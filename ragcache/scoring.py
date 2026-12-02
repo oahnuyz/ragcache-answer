@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import math
 
-WINDOW_SIZE = 200
-CHUNK_SIZE = 25
-KEEP_COUNT = 2
+WINDOW_SIZE = 400
+KEEP_COUNT = 1
 KAPPA_MIN = 80.0
 KAPPA_MAX = 160.0
 

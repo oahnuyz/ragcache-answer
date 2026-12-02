@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import heapq
 import json
@@ -12,18 +12,15 @@ import struct
 import time
 from uuid import uuid4
 
-from .compaction import CompactionFailed, CompactionResult, _fingerprint, validate_groups
-from .compaction_v4_planning import (
+from .compaction_planning import (
     REQUEST_LIMIT, THRESHOLD, balanced_chunks, cross_batches, node_components,
-    packed_messages, validate_packed_groups, VectorSimilarity,
+    packed_messages, validate_groups, validate_packed_groups, VectorSimilarity,
 )
 from .models import InvalidOutput
-from .prompts import COMPACT_SYSTEM, PROMPT_VERSION
-from .scoring import rank_group
+from .prompts import COMPACT_SYSTEM
+from .scoring import KEEP_COUNT, WINDOW_SIZE, rank_group
 from .trace import Trace, implementation_signature
 
-WINDOW_SIZE = 400
-KEEP_COUNT = 1
 WORKERS = 30
 SNAPSHOT_INTERVAL = 1_000
 PACK_FORMAT_ATTEMPTS = 2
@@ -31,6 +28,26 @@ TASK_ATTEMPTS = 4
 TERMINAL = {'done', 'skipped'}
 CROSS = {'edge_plan', 'merge_plan', 'edge', 'merge'}
 PLANNERS = {'edge_plan', 'merge_plan'}
+
+
+@dataclass
+class CompactionResult:
+    before: int
+    after: int
+    deleted_ids: list[str]
+    groups: int  # Final known equivalence classes; not scheduling barriers.
+    llm_batches: int  # Logical requests, excluding transport retries.
+    failed_centers: list[str]  # Compatibility field: failed task IDs.
+    skipped_centers: list[str]  # Compatibility field: no-request task IDs.
+    metrics: dict
+
+
+class CompactionFailed(RuntimeError):
+    """No physical deletions committed. Resume needs an explicit retry window."""
+
+
+def _fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 class _UnionFind:
@@ -733,7 +750,7 @@ def compact(store, graph, client, *, expand=True, workers=WORKERS, trace=None, r
     trace = trace or Trace()
     configuration = {'algorithm': 'lng_v4', 'expand': expand, 'workers': workers,
                      'embedding_threshold': THRESHOLD, 'request_limit': REQUEST_LIMIT,
-                     'keep': KEEP_COUNT, 'window_size': WINDOW_SIZE, 'prompt': PROMPT_VERSION,
+                     'keep': KEEP_COUNT, 'window_size': WINDOW_SIZE, 'prompt_sha256': hashlib.sha256(COMPACT_SYSTEM.encode()).hexdigest(),
                      'model': asdict(client.config), 'implementation': implementation_signature()}
     state = trace.load('compact_state')
     if state and state['configuration'] != configuration:
