@@ -1,0 +1,83 @@
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from ragcache.store import CacheStore
+from ragcache.types import CacheEntry
+
+
+class StoreWindowTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "cache #1.sqlite3"
+
+    def open(self, **kwargs):
+        return closing(CacheStore(self.path, embedding_identity={}, corpus_id="fixture", **kwargs))
+
+    def test_query_window_is_separate_persistent_and_idempotent_after_expiry(self):
+        with self.open() as store:
+            self.assertIsNone(store.fallback_stats()["recent_fallback_rate"])
+            store.put(CacheEntry("a", "question", ("doc",)), [1])
+            for index in range(205):
+                self.assertTrue(store.record_query_completion(str(index), index < 105))
+            self.assertEqual(store.usage.snapshot(store.entries)["fifo"], ["a"])
+        with self.open() as store:
+            self.assertFalse(store.record_query_completion("0", True))
+            with self.assertRaisesRegex(ValueError, "different outcome"):
+                store.record_query_completion("0", False)
+            self.assertEqual(store.fallback_stats(), {"k_window_queries": 200, "recent_query_count": 200,
+                                                     "recent_fallback_rate": .5})
+            store.db.execute("PRAGMA query_only=ON")
+            self.assertFalse(store.record_query_completion("evaluation", True))
+            self.assertEqual(store.fallback_stats()["recent_fallback_rate"], .5)
+
+    def test_explicit_and_unversioned_legacy_are_readable_and_never_written(self):
+        root = self.path.parent
+        for tagged in (True, False):
+            with self.subTest(tagged=tagged):
+                self.path = root / f"builder-{tagged}.sqlite"
+                with self.open() as store:
+                    store.put(CacheEntry("a", "question", ("doc",)), [1])
+                    with store.db:
+                        if tagged:
+                            store.db.execute("UPDATE metadata SET value='400' WHERE key='usage_window_size'")
+                        else:
+                            store.db.execute("DELETE FROM metadata WHERE key='usage_window_size'")
+                        store.db.execute("DROP TABLE query_completion_receipts")
+                    store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                original = self.path.read_bytes()
+                self.path = root / f"sealed-{tagged}" / "cache #1.sqlite3"
+                self.path.parent.mkdir()
+                self.path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "W=400"):
+                    with self.open():
+                        self.fail("Opened legacy cache for writing")
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+                with self.open(read_only=True, immutable=True) as store:
+                    self.assertTrue(store.query_only)
+                    self.assertEqual(store.usage.snapshot(store.entries)["window_size"], 400)
+                    self.assertEqual(store.fallback_stats()["recent_query_count"], 0)
+                    self.assertFalse(store.record_query_completion("q", True))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        store.db.execute("DELETE FROM entries")
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_read_only_live_wal_sees_committed_entries(self):
+        with self.open() as writer:
+            writer.put(CacheEntry("a", "question", ("doc",)), [1])
+            with self.open(read_only=True) as reader:
+                self.assertIn("a", reader.entries)
+                self.assertTrue(reader.query_only)
+            with self.assertRaisesRegex(ValueError, "sealed"):
+                with self.open(read_only=True, immutable=True):
+                    self.fail("Immutable mode would have omitted pending WAL records")
+
+    def test_readonly_open_does_not_create_a_database(self):
+        with self.assertRaises(FileNotFoundError):
+            with self.open(read_only=True):
+                pass
+        self.assertFalse(self.path.exists())

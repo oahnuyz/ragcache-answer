@@ -33,4 +33,6 @@ Split siblings lease their endpoint nodes until settlement. Accepted edge result
 
 Use the same `--run-id`, trace directory, database copy, option values and code revision to resume. The scheduler replays accepted receipts and can recover a compatible logged response that arrived before the receipt was written. If a task exhausts its retry budget, compaction keeps the checkpoints and the database transaction for deletion is withheld. Use `--retry-failed` to open a new retry window after resolving the failure. Compaction validates the database revision and usage snapshot before committing deletions.
 
-The runtime uses 30 workers, a 25-question request limit, a 400-ID recent-use window and one retained entry per confirmed group.
+The runtime uses 30 workers, a 25-question request limit, a 200-event recent-use window and one retained entry per confirmed group.
+
+Group-score ties are resolved by recent count and then by stable entry ID in ascending lexicographic order. When both older and recent usage exist and the 200-event window is full, recent usage carries 55.56% to 71.43% of the score. The separate 200-query fallback window measures online page-limit exhaustion.

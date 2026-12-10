@@ -10,17 +10,92 @@ import sqlite3
 import struct
 from typing import Iterable
 
+from .scoring import WINDOW_SIZE
 from .types import CacheEntry
 from .usage import UsageLedger
 
 
+K_WINDOW_QUERIES = 200
+
+
+def _read_connection(path: Path, *, immutable: bool):
+    """Use SQLite locking for live reads and sidecar-free reads for sealed snapshots."""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    wal = Path(str(path) + "-wal")
+    journal = Path(str(path) + "-journal")
+    if immutable:
+        if any(sidecar.exists() and sidecar.stat().st_size for sidecar in (wal, journal)):
+            raise ValueError("Immutable cache must be a sealed, checkpointed database without pending journals")
+    uri = path.resolve().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    db = sqlite3.connect(uri, uri=True)
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+def _stored_window(db) -> int | None:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not tables:
+        return None
+    if "metadata" not in tables:
+        raise ValueError("Missing cache metadata")
+    row = db.execute("SELECT value FROM metadata WHERE key='usage_window_size'").fetchone()
+    if row is None:
+        # The release before window size was bound to metadata always used 400.
+        return 400
+    size = json.loads(row[0])
+    if type(size) is not int or size < 1:
+        raise ValueError("Invalid usage_window_size in cache metadata")
+    if "usage_fifo" in tables and db.execute(
+            "SELECT 1 FROM usage_fifo LIMIT 1 OFFSET ?", (size,)).fetchone():
+        raise ValueError("Usage FIFO exceeds its bound usage_window_size; inspect or rebuild a separate cache")
+    return size
+
+
 class CacheStore:
-    def __init__(self, path: str | Path, *, embedding_identity: dict, corpus_id: str):
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript("""
+    def __init__(self, path: str | Path, *, embedding_identity: dict, corpus_id: str,
+                 read_only: bool = False, immutable: bool = False):
+        if immutable and not read_only:
+            raise ValueError("immutable=True requires read_only=True")
+        if read_only and str(path) == ":memory:":
+            raise ValueError("A read-only cache requires an existing database file")
+        self.read_only = read_only
+        file = Path(path)
+        if read_only:
+            sealed = not file.stat().st_mode & 0o222 and not Path(str(file) + "-wal").exists()
+            self.db = _read_connection(file, immutable=immutable or sealed)
+        else:
+            if str(path) != ":memory:":
+                if file.exists() and file.stat().st_size:
+                    # Even opening an old WAL database to inspect its metadata
+                    # can create sidecars. Probe before opening a writable handle.
+                    wal = Path(str(file) + "-wal")
+                    probe = _read_connection(file, immutable=not wal.exists())
+                    try:
+                        self._require_current_window(_stored_window(probe))
+                    finally:
+                        probe.close()
+                file.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(str(path))
+        try:
+            self._open(embedding_identity, corpus_id)
+        except BaseException:
+            self.db.close()
+            raise
+
+    @staticmethod
+    def _require_current_window(size):
+        if size is not None and size != WINDOW_SIZE:
+            raise ValueError(f"Cache usage window is W={size}; open read_only for inspection "
+                             f"or rebuild a separate W={WINDOW_SIZE} cache from audited events")
+
+    def _open(self, embedding_identity, corpus_id):
+        window = _stored_window(self.db)
+        if not self.read_only:
+            self._require_current_window(window)
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.executescript("""
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS entries (
                 id TEXT PRIMARY KEY, record TEXT NOT NULL, vector BLOB NOT NULL
@@ -28,11 +103,18 @@ class CacheStore:
             CREATE TABLE IF NOT EXISTS compaction_commits (
                 run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
             );
-        """)
+            CREATE TABLE IF NOT EXISTS query_completion_receipts (
+                seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL,
+                exhausted_page_cap INTEGER NOT NULL CHECK (exhausted_page_cap IN (0, 1))
+            );
+            """)
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('usage_window_size', ?)",
+                                (json.dumps(WINDOW_SIZE),))
         self._bind("schema_version", 1)
         self._bind("embedding_identity", embedding_identity)
         self._bind("corpus_id", corpus_id)
-        self.usage = UsageLedger(self.db)
+        self.usage = UsageLedger(self.db, window_size=window or WINDOW_SIZE, read_only=self.read_only)
         self.entries: dict[str, CacheEntry] = {}
         self.vectors: dict[str, tuple[float, ...]] = {}
         for entry_id, record, packed in self.db.execute("SELECT id, record, vector FROM entries ORDER BY id"):
@@ -50,13 +132,53 @@ class CacheStore:
 
     def _bind(self, key: str, value) -> None:
         existing = self._metadata(key)
-        if existing is not None and existing != value:
-            raise ValueError(f"Cache configuration changed: {key}; use a new cache database")
+        if existing is not None:
+            if existing != value:
+                raise ValueError(f"Cache configuration changed: {key}; use a new cache database")
+            return
+        if self.query_only:
+            if key == "embedding_output" and not self.entries:
+                return
+            raise ValueError(f"Read-only cache is missing metadata binding: {key}")
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO metadata VALUES (?,?)", (key, json.dumps(value, sort_keys=True)))
 
     def bind_embedding(self, vector: list[float], response_model: str) -> None:
         self._bind("embedding_output", {"dimensions": len(vector), "response_model": response_model})
+
+    @property
+    def query_only(self) -> bool:
+        return self.read_only or bool(self.db.execute("PRAGMA query_only").fetchone()[0])
+
+    def record_query_completion(self, request_id: str, exhausted_page_cap: bool) -> bool:
+        """Record a successful query once in completion order, independently of usage events."""
+        if not isinstance(request_id, str) or not request_id or type(exhausted_page_cap) is not bool:
+            raise ValueError("A query completion needs a nonempty request ID and a boolean flag")
+        if self.query_only:
+            return False
+        with self.db:
+            inserted = self.db.execute(
+                "INSERT INTO query_completion_receipts(request_id, exhausted_page_cap) VALUES (?, ?) "
+                "ON CONFLICT(request_id) DO NOTHING", (request_id, exhausted_page_cap))
+            if inserted.rowcount:
+                return True
+            previous = self.db.execute(
+                "SELECT exhausted_page_cap FROM query_completion_receipts WHERE request_id=?",
+                (request_id,)).fetchone()[0]
+            if previous != exhausted_page_cap:
+                raise ValueError("Query completion receipt reused with a different outcome")
+            return False
+
+    def fallback_stats(self) -> dict:
+        """Read the most recent completed queries; keep old receipts for replay idempotence."""
+        count, rate = 0, None
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                           "AND name='query_completion_receipts'").fetchone():
+            count, rate = self.db.execute(
+                "SELECT COUNT(*), AVG(exhausted_page_cap) FROM "
+                "(SELECT exhausted_page_cap FROM query_completion_receipts ORDER BY seq DESC LIMIT ?)",
+                (K_WINDOW_QUERIES,)).fetchone()
+        return {"k_window_queries": K_WINDOW_QUERIES, "recent_query_count": count, "recent_fallback_rate": rate}
 
     @property
     def corpus_id(self) -> str:

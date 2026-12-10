@@ -84,7 +84,7 @@ class BoundaryTests(unittest.TestCase):
     def test_malformed_completion_structure_retries_at_boundary(self):
         transport = ScriptedTransport([{"choices": [None]}, no_match()])
         _, result = last_page_turn(transport, Trace())
-        self.assertEqual(result, {"kind": "final", "answer": None, "evidence": []})
+        self.assertEqual(result, {"kind": "final", "terminal": "no_reusable_answer", "answer": None, "evidence": []})
         self.assertEqual(len(transport.chats), 2)
 
     def test_persistent_cache_rejects_changed_embedding_identity(self):

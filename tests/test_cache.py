@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from ragcache.documents import MemoryDocumentProvider
+from ragcache.models import RetryExhausted
 from ragcache.service import CacheConfig, RAGCache
 from ragcache.store import CacheStore
 from ragcache.types import CacheEntry, RAGAnswer
@@ -50,7 +52,7 @@ class CacheTests(unittest.TestCase):
 
     def test_first_page_success_does_not_put(self):
         self.seed(2)
-        transport = ScriptedTransport([read_answers("q000"), select("q000")])
+        transport = ScriptedTransport([read_answers("1"), select("1")])
         result = self.cache(transport).query("question", FakeRAG())
         self.assertEqual((result.source, result.answer, result.pages_viewed),
                          ("cache", "Stored answer 0", 1))
@@ -64,7 +66,7 @@ class CacheTests(unittest.TestCase):
     def test_second_page_success_puts_actual_support_and_reuses_embedding(self):
         self.seed(11)
         transport = ScriptedTransport([completion(calls=[("next_page", {})]),
-                                       read_answers("q010"), select("q010")])
+                                       read_answers("11"), select("11")])
         rag = FakeRAG()
         result = self.cache(transport).query("new question", rag)
         self.assertEqual((result.pages_viewed, rag.calls), (2, 0))
@@ -87,6 +89,42 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(result.metrics["external_usage"]["rag"]["total_tokens"], 123)
         self.assertFalse(transport.chats)
 
+    def test_only_a_normal_miss_with_overflow_counts_as_exhaustion(self):
+        self.seed(3)
+        self.store.bind_embedding([1.0, 0.0], "test-embedding")
+        self.store.db.execute("PRAGMA query_only = ON")
+        for cap, expected in ((2, True), (3, False), (4, False)):
+            transport = ScriptedTransport([no_match()])
+            cache = self.cache(transport, max_candidates=cap, page_size=4)
+            result = cache.query("question", FakeRAG(), request_id=f"cap-{cap}")
+            self.assertEqual(result.cache_terminal, "no_reusable_answer")
+            self.assertIs(result.exhausted_page_cap, expected)
+            shown = json.loads(transport.chats[0]["messages"][1]["content"])
+            self.assertEqual(len(shown["questions"]), min(3, cap))
+            self.assertFalse(shown["has_next"])
+            self.assertIsNone(result.cache_entry_id)
+        self.assertEqual(cache.stats()["recent_query_count"], 0)
+
+    def test_display_id_cannot_be_confused_with_a_database_id(self):
+        long_id = "ab" * 32
+        self.store.put(CacheEntry(long_id, "First?", ("d0",), "First answer"), [1, 0])
+        self.store.put(CacheEntry("1", "Second?", ("d1",), "Second answer"), [0, 1])
+        transport = ScriptedTransport([
+            completion(calls=[("next_page", {})]),
+            read_answers(long_id), read_answers("2", "1"), select(long_id), select("1"),
+        ])
+        result = self.cache(transport, page_size=1, max_candidates=2).query("new", FakeRAG())
+        self.assertEqual(transport.chats[1], transport.chats[2])
+        self.assertEqual(transport.chats[3], transport.chats[4])
+        self.assertNotIn(long_id, json.dumps(transport.chats))
+        answers = json.loads(transport.chats[-1]["messages"][-1]["content"])["answers"]
+        self.assertEqual(answers, [{"question_id": "2", "answer": "Second answer"},
+                                   {"question_id": "1", "answer": "First answer"}])
+        self.assertEqual((result.answer, result.evidence, result.helpful_history_question_ids),
+                         ("First answer", ("d0",), (long_id,)))
+        counts = self.store.usage.snapshot(self.store.entries)["counts"]
+        self.assertEqual((counts[long_id]["historical"], counts["1"]["historical"]), (2, 1))
+
     def test_threshold_filters_before_paging(self):
         self.store.put(CacheEntry("q000", "unrelated", ("d0",)), [0.0, 1.0])
         transport = ScriptedTransport()
@@ -96,8 +134,8 @@ class CacheTests(unittest.TestCase):
 
     def test_second_page_selection_uses_the_selected_entry_evidence(self):
         self.seed(11)
-        transport = ScriptedTransport([completion(calls=[("next_page", {})]), read_answers("q010"),
-                                       select("q000"), select("q010")])
+        transport = ScriptedTransport([completion(calls=[("next_page", {})]), read_answers("11"),
+                                       select("1"), select("11")])
         result = self.cache(transport).query("new", FakeRAG())
         self.assertEqual(self.store.entries[result.cache_entry_id].evidence, ("d10",))
         self.assertEqual(transport.chats[2], transport.chats[3])
@@ -125,11 +163,11 @@ class CacheTests(unittest.TestCase):
         self.seed(121)
         for pages in (6, 12):
             with self.subTest(pages=pages):
-                position = (pages - 1) * 10
-                qid = f"q{position:03}"
+                position = pages * 10 - 1
+                display_id = str(position + 1)
                 transport = ScriptedTransport([
                     *[completion(calls=[("next_page", {})]) for _ in range(pages - 1)],
-                    read_answers(qid), select(qid),
+                    read_answers(display_id), select(display_id),
                 ])
                 rag = FakeRAG()
                 config = {} if pages == 6 else {"max_candidates": 120}
@@ -161,7 +199,7 @@ class CacheTests(unittest.TestCase):
 
     def test_invalid_selection_replays_last_round_without_rereading(self):
         self.seed(1)
-        transport = ScriptedTransport([read_answers("q000"), completion(raw="not a tool"), select("q000")])
+        transport = ScriptedTransport([read_answers("1"), completion(raw="not a tool"), select("1")])
         result = self.cache(transport).query("new", FakeRAG())
         self.assertEqual(transport.chats[1], transport.chats[2])
         self.assertFalse(self.docs.reads)
@@ -170,19 +208,24 @@ class CacheTests(unittest.TestCase):
 
 
 
-    def test_invalid_outputs_get_three_retries_then_rag(self):
+    def test_invalid_outputs_get_three_retries_and_resume_from_checkpoint(self):
         self.seed(1)
         transport = ScriptedTransport([completion(raw="bad")] * 4)
         rag = FakeRAG()
-        result = self.cache(transport).query("new", rag)
+        cache = self.cache(transport)
+        with self.assertRaises(RetryExhausted):
+            cache.query("new", rag, request_id="recover")
         self.assertEqual(len(transport.chats), 4)
+        self.assertEqual(rag.calls, 0)
+        transport.replies.append(no_match())
+        result = cache.query("new", rag, request_id="recover")
         self.assertEqual(rag.calls, 1)
         self.assertEqual(result.pages_viewed, 1)
 
     def test_read_ids_not_yet_shown_are_rejected_before_side_effects(self):
         self.seed(11)
         transport = ScriptedTransport([
-            read_answers("q010"), completion(calls=[("next_page", {})]), no_match(),
+            read_answers("11"), completion(calls=[("next_page", {})]), no_match(),
         ])
         result = self.cache(transport).query("new", FakeRAG())
         self.assertEqual(result.pages_viewed, 2)
@@ -198,10 +241,10 @@ class CacheTests(unittest.TestCase):
 
     def test_interrupt_after_read_resumes_without_replaying_tools(self):
         self.seed(1)
-        transport = ScriptedTransport([read_answers("q000"), KeyboardInterrupt()])
+        transport = ScriptedTransport([read_answers("1"), KeyboardInterrupt()])
         with self.assertRaises(KeyboardInterrupt):
             self.cache(transport).query("new", FakeRAG(), request_id="interrupted")
-        second = ScriptedTransport([select("q000")])
+        second = ScriptedTransport([select("1")])
         result = self.cache(second).query("new", FakeRAG(), request_id="interrupted")
         self.assertEqual(result.answer, "Stored answer 0")
         self.assertFalse(self.docs.reads)
@@ -219,7 +262,7 @@ class CacheTests(unittest.TestCase):
 
     def test_only_a_selected_previously_read_answer_gets_usage_credit(self):
         self.seed(2, shared=True)
-        transport = ScriptedTransport([read_answers("q000", "q001"), select("q001")])
+        transport = ScriptedTransport([read_answers("1", "2"), select("2")])
         result = self.cache(transport).query("new", FakeRAG(), request_id="helpful")
         self.assertEqual(result.helpful_history_question_ids, ("q001",))
         self.assertFalse(self.docs.reads)
@@ -233,21 +276,21 @@ class CacheTests(unittest.TestCase):
 
     def test_bad_selection_exhausts_three_retries_without_helpful_count(self):
         self.seed(2)
-        transport = ScriptedTransport([read_answers("q000")] + [select("q001")] * 4)
+        transport = ScriptedTransport([read_answers("1")] + [select("2")] * 4)
         rag = FakeRAG()
-        result = self.cache(transport).query("new", rag)
-        self.assertEqual((result.source, rag.calls), ("rag", 1))
+        with self.assertRaises(RetryExhausted):
+            self.cache(transport).query("new", rag)
+        self.assertEqual(rag.calls, 0)
+        self.assertEqual(self.store.fallback_stats()["recent_query_count"], 0)
         self.assertEqual(len(transport.chats), 5)
         stats = self.store.usage.snapshot(self.store.entries)
         self.assertEqual(stats["counts"]["q000"]["historical"], 1)
         self.assertEqual(stats["counts"]["q001"]["historical"], 1)
-        self.assertEqual(len(stats["counts"]), 3)
-
-
+        self.assertEqual(len(stats["counts"]), 2)
 
     def test_resume_after_usage_transaction_does_not_double_count(self):
         self.seed(1)
-        transport = ScriptedTransport([read_answers("q000"), select("q000")])
+        transport = ScriptedTransport([read_answers("1"), select("1")])
         original = self.store.usage.record_helpful
 
         def record(*args):

@@ -65,7 +65,7 @@ with closing(cache.store):
 ## Online query flow
 
 1. Embed the user question once. Search the stored, normalized question vectors by cosine similarity and break ties by entry ID. The ranking is fixed for the query and an optional similarity threshold filters it before pagination.
-2. Pass the first page of question IDs and texts to the agent. The default is **10 candidates per page, 60 candidates total** (six pages). The maximum is **120 candidates and 12 pages**. Smaller pages also obey `max_candidates <= page_size * 12`.
+2. Show the agent each question with its one-based rank as a short string ID. With the default **10 candidates per page, 60 candidates total**, page one shows `"1"` through `"10"` and page two starts at `"11"`. These IDs stay fixed throughout the query. The maximum is **120 candidates and 12 pages**. Smaller pages also obey `max_candidates <= page_size * 12`.
 3. Apply the [Cache prompt](ragcache/prompts.py). The model compares the main question and its answer-changing conditions before reading stored answers. Each turn accepts exactly one currently available tool call. Evidence document contents are never fetched during the Cache lookup.
 
 | Tool | Available when | Effect |
@@ -74,6 +74,8 @@ with closing(cache.store):
 | `next_page()` | More candidates remain in the fixed ranking | Reveal the next page of IDs and question texts. Previously read nonempty answers remain selectable across pages and batches. |
 | `select_answer(question_id)` | At least one nonempty answer has been read | Validate the ID against all nonempty answers read in this query. End lookup and return the chosen answer verbatim. |
 | `no_reusable_answer()` | The last available page is displayed | End lookup and route the query to the RAG backend. |
+
+For example, `read_answer({"question_ids":["2","11"]})` can read two displayed questions across pages. Its response uses the same short IDs. When the model calls `select_answer({"question_id":"2"})`, RAGCache resolves the selection to the persistent entry ID for usage credit, evidence lookup and `helpful_history_question_ids`. The query checkpoint records both IDs.
 
 | Lookup outcome | Database behavior |
 |---|---|
@@ -99,7 +101,7 @@ A compaction run uses **30 workers** and keeps **one entry per confirmed equival
 
 ### Which entry survives
 
-An admission and a successful answer selection each add a usage event. The usage ledger tracks lifetime count `H_i` and count `R_i` within the most recent **400 use IDs**. Each compaction freezes this ledger. For a group, form the normalized older and recent usage distributions and then mix them as follows.
+An admission and a successful answer selection each add a usage event. The usage ledger tracks lifetime count `H_i` and count `R_i` within the most recent **200 use IDs**. Each compaction freezes this ledger. For a group, form the normalized older and recent usage distributions and then mix them as follows.
 
 ```text
 p_i = (H_i - R_i) / sum_j(H_j - R_j)
@@ -110,7 +112,13 @@ lambda = n / (n + kappa)
 score_i = (1 - lambda) * p_i + lambda * q_i
 ```
 
-Here `n` is the number of use IDs in the frozen recent window. If only one distribution exists, use it alone. Higher scores win, followed by higher recent counts and lexicographic entry ID. See [LNG v4 design and recovery](docs/lng_compaction.md) for request envelopes and recovery details.
+Here `n` is the number of use IDs in the frozen recent window. When the window is full and both distributions exist, the recent weight ranges from 55.56% to 71.43%. If only one distribution exists, use it alone. Higher scores win, followed by higher recent counts and lexicographic entry ID. See [LNG v4 design and recovery](docs/lng_compaction.md) for request envelopes and recovery details.
+
+### Page-limit exhaustion
+
+`cache.stats()` and CLI `stats` report two independent windows. `usage_window_events` counts the most recent 200 use IDs for retention. `k_window_queries` counts up to 200 completed online queries in completion order. A query contributes one to the exhaustion numerator when the model reaches the configured page cap, requests fallback, and another eligible candidate exists beyond the cap. The extra candidate is used only for this check. Empty retrieval and natural exhaustion contribute zero. `recent_query_count` is the denominator and `recent_fallback_rate` is the fraction, or `null` for an empty window. Each completed request ID contributes once.
+
+The example configurations use a cosine threshold of 0.30. Open frozen stores with `CacheStore(..., read_only=True)` for evaluation. Use `immutable=True` only for a closed, checkpointed snapshot. Read-only queries return their terminal decision and exhaustion flag and leave usage, entries and query statistics untouched. Open older 400-event stores read-only for inspection. Rebuild the event ledger in a separate database when changing window sizes.
 
 ## Model gateway protocol
 
@@ -132,7 +140,7 @@ The built-in transport expects non-streaming JSON responses and uses bearer auth
 
 Set `run_directory` to persist traces. Each request ID maps to a hashed subdirectory. Query traces under `queries/` include the frozen ranking, tool history, model request, response and validation events, query and agent state, and usage totals. To recover a query, supply the same `--request-id`, question, configuration, database, trace directory and code version. A completed query can return its saved result. Admission and useful-answer credits have idempotent identifiers.
 
-Resume a compaction with the same `--run-id`, database copy, trace directory and configuration. The scheduler validates the snapshot before resuming. If a bounded task retry window is exhausted, `compact --retry-failed` explicitly grants a new window for failed tasks. Cache lookups retry a rejected model turn in place up to three times before the service falls back. A running compaction should have exclusive ownership of its writable database copy.
+Resume a compaction with the same `--run-id`, database copy, trace directory and configuration. The scheduler validates the snapshot before resuming. If a bounded task retry window is exhausted, `compact --retry-failed` explicitly grants a new window for failed tasks. Cache lookups retry a rejected model turn in place up to three times. Exhausted retries raise a technical failure and preserve the query checkpoint. A running compaction should have exclusive ownership of its writable database copy.
 
 The public trace summary records all actual requests, including retries, and exposes accepted and discarded usage by stage. External baseline usage appears separately. The trace can contain private questions, stored answers and model responses. Treat it as run data.
 

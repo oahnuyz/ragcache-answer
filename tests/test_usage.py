@@ -28,12 +28,12 @@ class UsageTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.usage.record_helpful('q',['a'])
         self.assertEqual(self.snapshot(),s)
 
-    def test_window_400_evicts_ids_not_queries(self):
+    def test_window_200_evicts_ids_not_queries(self):
         self.add('a');self.add('b')
         for j in range(210):self.store.usage.record_helpful(str(j),['a','b'])
-        s=self.snapshot();self.assertEqual(s['n'],400)
-        self.assertEqual(s['counts']['a'],{'historical':211,'recent':200})
-        self.assertEqual(s['counts']['b'],{'historical':211,'recent':200})
+        s=self.snapshot();self.assertEqual(s['n'],200)
+        self.assertEqual(s['counts']['a'],{'historical':211,'recent':100})
+        self.assertEqual(s['counts']['b'],{'historical':211,'recent':100})
 
     def test_delete_purges_without_refill_or_transfer(self):
         self.add('a');self.add('b')

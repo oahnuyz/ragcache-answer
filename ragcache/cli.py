@@ -42,7 +42,7 @@ def main() -> None:
     else:
         if not args.config:
             parser.error("--config is required")
-        cache, rag = open_cache(args.config, require_key=args.command != "stats")
+        cache, rag = open_cache(args.config, require_key=args.command != "stats", read_only=args.command == "stats")
         try:
             if args.command == "query":
                 result = asdict(cache.query(args.question, rag, request_id=args.request_id))
@@ -51,8 +51,7 @@ def main() -> None:
             elif args.command == "compact":
                 result = asdict(cache.compact(expand=args.mode == "one-hop", workers=args.workers, run_id=args.run_id, retry_failed=args.retry_failed))
             else:
-                result = {"entries": len(cache.store.entries), "evidence_nodes": len(cache.graph.nodes),
-                          "revision": cache.store.revision}
+                result = cache.stats()
         finally:
             cache.store.close()
     print(json.dumps(result, ensure_ascii=False, indent=2))

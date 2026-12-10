@@ -58,7 +58,7 @@ class ReferenceTests(unittest.TestCase):
             store=CacheStore(Path(tmp)/'db',embedding_identity={},corpus_id='c')
             try:
                 store.put(CacheEntry('a','q',('d',),'cache answer'),[1,0])
-                transport=ScriptedTransport([read_answers('a'), select('a')])
+                transport=ScriptedTransport([read_answers('1'), select('1')])
                 cache=RAGCache(store,self.docs,transport.client())
                 r=cache.query('q',self.backend({'q':self.record}))
                 self.assertEqual(r.answer,'cache answer');self.assertEqual(r.rag_metadata,{})

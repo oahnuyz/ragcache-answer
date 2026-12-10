@@ -38,6 +38,8 @@ class QueryResult:
     request_id: str
     helpful_history_question_ids: tuple[str, ...] = ()
     rag_metadata: dict[str, Any] = field(default_factory=dict)
+    cache_terminal: str = ""
+    exhausted_page_cap: bool = False
 
 
 class DocumentProvider(Protocol):

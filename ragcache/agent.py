@@ -41,6 +41,7 @@ class CacheOutcome:
     answer: str | None
     evidence: tuple[str, ...]
     pages_viewed: int
+    terminal: str
     helpful_history_question_ids: tuple[str, ...] = ()
 
 
@@ -75,12 +76,14 @@ class CacheAgent:
         state = trace.load("cache_state")
         if state is None:
             state = {
-                "question": question, "candidates": [asdict(e) for e in candidates],
+                "question": question,
+                "candidates": [{**asdict(entry), "display_id": str(rank)}
+                               for rank, entry in enumerate(candidates, start=1)],
                 "shown": 0, "pages": 0, "read_question_ids": [], "messages": [],
                 "pending": [], "next_tool": 0,
             }
             if not candidates:
-                state["outcome"] = asdict(CacheOutcome(None, (), 0))
+                state["outcome"] = asdict(CacheOutcome(None, (), 0, "empty_candidates"))
             else:
                 page = self._next_page(state)
                 state["messages"] = [
@@ -117,11 +120,18 @@ class CacheAgent:
             if decision["kind"] == "tools":
                 state.update(pending=decision["calls"], next_tool=0)
             else:
-                state["outcome"] = asdict(CacheOutcome(decision["answer"], tuple(decision["evidence"]), state["pages"],
+                state["outcome"] = asdict(CacheOutcome(decision["answer"], tuple(decision["evidence"]), state["pages"], decision["terminal"],
                                                        tuple(decision.get("helpful_history_question_ids", []))))
             trace.save("cache_state", state)
         outcome = state["outcome"]
-        return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"],
+        terminal = outcome.get("terminal")
+        if terminal is None:
+            # Older agent checkpoints retain the validated final tool message.
+            terminal = (state["messages"][-1]["tool_calls"][0]["function"]["name"]
+                        if state["candidates"] else "empty_candidates")
+        if terminal not in ("select_answer", "no_reusable_answer", "empty_candidates"):
+            raise ValueError("Cache checkpoint has no valid terminal decision")
+        return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"], terminal,
                             tuple(outcome.get("helpful_history_question_ids", [])))
 
     def _has_next(self, state: dict) -> bool:
@@ -133,18 +143,23 @@ class CacheAgent:
         state["shown"] = stop
         state["pages"] += 1
         page = {"page": state["pages"], "questions": [
-            {"id": row["id"], "question": row["question"]} for row in state["candidates"][start:stop]],
+            {"id": display_id, "question": row["question"]}
+            for display_id, row in self._displayed_entries(state, start).items()],
             "has_next": self._has_next(state)}
         if not self._has_next(state):
             page["instruction"] = self.last_page_instruction
         return page
 
     @staticmethod
-    def _displayed_entries(state):
-        return {row["id"]: row for row in state["candidates"][:state["shown"]]}
+    def _displayed_entries(state, start=0):
+        # Older checkpoints already presented entry IDs to the model.
+        return {row.get("display_id", row["id"]): row
+                for row in state["candidates"][start:state["shown"]]}
 
     def _unread_ids(self, state: dict) -> set[str]:
-        return self._displayed_entries(state).keys() - set(state.get("inspected_answer_ids", []))
+        inspected = set(state.get("inspected_answer_ids", []))
+        return {display_id for display_id, row in self._displayed_entries(state).items()
+                if row["id"] not in inspected}
 
     def _tools(self, state: dict) -> list[dict]:
         tools = []
@@ -164,14 +179,15 @@ class CacheAgent:
         answers = []
         available = []
         for question_id in question_ids:
-            answer = displayed[question_id].get("answer")
+            row = displayed[question_id]
+            answer = row.get("answer")
             if isinstance(answer, str) and answer.strip():
-                available.append(question_id)
+                available.append(row["id"])
             else:
                 answer = None
             answers.append({"question_id": question_id, "answer": answer})
         state["read_question_ids"].extend(available)
-        state.setdefault("inspected_answer_ids", []).extend(question_ids)
+        state.setdefault("inspected_answer_ids", []).extend(displayed[i]["id"] for i in question_ids)
         return {"answers": answers}
 
     def _validate(self, message: dict, state: dict) -> dict:
@@ -189,14 +205,14 @@ class CacheAgent:
             if set(args) != {"question_id"}:
                 raise InvalidOutput("select_answer takes only question_id")
             question_id = args["question_id"]
-            if not isinstance(question_id, str) or question_id not in state["read_question_ids"]:
+            row = self._displayed_entries(state).get(question_id) if isinstance(question_id, str) else None
+            if row is None or row["id"] not in state["read_question_ids"]:
                 raise InvalidOutput("Select only a non-empty stored answer you have read")
-            row = self._displayed_entries(state)[question_id]
-            return {"kind": "final", "answer": row["answer"],
+            return {"kind": "final", "terminal": name, "answer": row["answer"],
                     "evidence": list(row["evidence"]) if state["pages"] >= 2 else [],
-                    "helpful_history_question_ids": [question_id]}
+                    "helpful_history_question_ids": [row["id"]]}
         if args:
             raise InvalidOutput(f"{name} takes no arguments")
         if name == "next_page":
             return {"kind": "tools", "calls": calls}
-        return {"kind": "final", "answer": None, "evidence": []}
+        return {"kind": "final", "terminal": name, "answer": None, "evidence": []}

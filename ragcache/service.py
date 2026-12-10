@@ -53,6 +53,11 @@ class RAGCache:
         key = hashlib.sha256(request_id.encode()).hexdigest()
         return Trace(self.run_directory / category / key if self.run_directory else None)
 
+    def stats(self) -> dict:
+        return {"entries": len(self.store.entries), "evidence_nodes": len(self.graph.nodes),
+                "revision": self.store.revision, "usage_window_events": self.store.usage.window_size,
+                **self.store.fallback_stats()}
+
     def put(self, question: str, answer: str | None, evidence: list[str] | tuple[str, ...],
             rag_total_tokens: int | None, *, entry_id: str | None = None, source: str = "rag",
             metadata: dict | None = None, trace: Trace | None = None,
@@ -94,7 +99,7 @@ class RAGCache:
         trace = self._trace("queries", request_id)
         configuration = {"cache": asdict(self.config), "model": asdict(self.client.config),
                          "prompt": CacheAgent.prompt_version, "corpus_id": self.store.corpus_id,
-                         "implementation": implementation_signature()}
+                         "implementation": implementation_signature(), "query_only": self.store.query_only}
         state = trace.load("query_state") or {"question": question, "request_id": request_id,
                                                "configuration": configuration}
         if state["question"] != question or state["configuration"] != configuration:
@@ -112,7 +117,8 @@ class RAGCache:
             trace.emit("span", stage="query_wall", seconds=time.perf_counter() - started)
         result = QueryResult(state["answer"], state["source"], tuple(state["evidence"]),
                              state["pages"], state.get("cache_entry_id"), trace.summary(), request_id,
-                             tuple(state.get("helpful_history_question_ids", [])), state.get("rag_metadata", {}))
+                             tuple(state.get("helpful_history_question_ids", [])), state.get("rag_metadata", {}),
+                             state["cache_outcome"]["terminal"], state["exhausted_page_cap"])
         state["result"] = asdict(result)
         trace.save("query_state", state)
         return result
@@ -125,11 +131,13 @@ class RAGCache:
             trace.save("query_state", state)
         if "candidates" not in state:
             with trace.span("cache_vector_search"):
-                hits = self.store.search(state["embedding"][0], limit=self.config.max_candidates,
+                hits = self.store.search(state["embedding"][0], limit=self.config.max_candidates + 1,
                                          threshold=self.config.similarity_threshold)
+            state["has_more_after_cap"] = len(hits) > self.config.max_candidates
+            hits = hits[:self.config.max_candidates]
             state["candidates"] = [asdict(e) for e, _ in hits]
             trace.emit("cache_ranking", hits=[{"id": e.id, "score": score} for e, score in hits],
-                       revision=self.store.revision)
+                       revision=self.store.revision, has_more_after_cap=state["has_more_after_cap"])
             trace.save("query_state", state)
         if "cache_outcome" not in state:
             candidates = [CacheEntry(**{**r, "evidence": tuple(r["evidence"])}) for r in state["candidates"]]
@@ -139,9 +147,8 @@ class RAGCache:
                     outcome = agent.run(question, candidates, trace)
                     state["cache_outcome"] = asdict(outcome)
                 except RetryExhausted as exc:
-                    saved = trace.load("cache_state") or {}
-                    state["cache_outcome"] = {"answer": None, "evidence": [], "pages_viewed": saved.get("pages", 0)}
                     trace.emit("cache_failed", error=str(exc))
+                    raise
             trace.save("query_state", state)
 
     def _execute_query(self, question: str, request_id: str, state: dict,
@@ -152,7 +159,7 @@ class RAGCache:
             self._lookup_cache(question, state, trace)
         outcome = state["cache_outcome"]
         result = None
-        if "answer" not in state and outcome["answer"] is None:
+        if "answer" not in state and outcome["terminal"] in ("no_reusable_answer", "empty_candidates"):
             if rag is None:
                 raise CacheMiss("Cache cannot answer; supply a RAGBackend to enable fallback")
             with trace.span("rag_wall"):
@@ -164,6 +171,9 @@ class RAGCache:
                         trace: Trace, result: RAGAnswer | None) -> None:
         outcome = state["cache_outcome"]
         state["pages"] = outcome["pages_viewed"]
+        max_pages = (self.config.max_candidates + self.config.page_size - 1) // self.config.page_size
+        state["exhausted_page_cap"] = (outcome["terminal"] == "no_reusable_answer"
+                                       and state["pages"] == max_pages and state["has_more_after_cap"])
         if "answer" not in state:
             if outcome["answer"] is not None:
                 state.update(answer=outcome["answer"], evidence=outcome["evidence"], source="cache",
@@ -180,6 +190,8 @@ class RAGCache:
                         **result.metadata.get("external_usage", {}),
                         "total_tokens": result.metadata.get("total_tokens")})
             trace.save("query_state", state)
+        if self.store.query_only:
+            return
         if state["pages"] >= 2 or state["source"] == "rag":
             summary = trace.summary()
             rag_usage = summary["api"].get("rag_llm", {})
@@ -199,6 +211,7 @@ class RAGCache:
             recorded = self.store.usage.record_helpful(request_id, helpful)
             if recorded:
                 trace.emit("helpful_usage", request_id=request_id, ids=helpful)
+        self.store.record_query_completion(request_id, state["exhausted_page_cap"])
 
     def delete(self, entry_id: str) -> None:
         if entry_id not in self.store.entries:

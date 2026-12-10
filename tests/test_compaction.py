@@ -489,16 +489,16 @@ class CompactionV4Tests(unittest.TestCase):
             self.compact(ScriptedTransport(handler=respond), expand=False)
         self.assertEqual(set(self.store.entries), {'q00', 'q01', 'q02'})
 
-    def test_service_entrypoint_accepts_frozen_400_and_keeps_one(self):
+    def test_service_entrypoint_uses_recent_200_of_400_and_keeps_one(self):
         for index in range(400):
             self.add(f'q{index:03}', ['pair' if index in (0, 399) else f'isolated{index}'])
-        self.assertEqual(self.store.usage.snapshot(self.store.entries)['n'], 400)
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)['n'], 200)
         transport = ScriptedTransport(handler=lambda p: reply(p, synonymous=True))
         service = RAGCache(self.store, None, transport.client())
         result = service.compact(expand=False)
         self.assertEqual((result.before, result.after), (400, 399))
-        self.assertEqual(result.deleted_ids, ['q399'])
-        self.assertEqual(self.store.usage.snapshot(self.store.entries)['n'], 399)
+        self.assertEqual(result.deleted_ids, ['q000'])
+        self.assertEqual(self.store.usage.snapshot(self.store.entries)['n'], 200)
 
     def test_compact_only_the_working_copy(self):
         from contextlib import closing

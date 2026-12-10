@@ -13,8 +13,11 @@ from .scoring import WINDOW_SIZE
 
 
 class UsageLedger:
-    def __init__(self, db):
+    def __init__(self, db, *, window_size=WINDOW_SIZE, read_only=False):
         self.db = db
+        self.window_size = window_size
+        if read_only:
+            return
         db.executescript("""
             CREATE TABLE IF NOT EXISTS usage_counts (
                 id TEXT PRIMARY KEY, historical INTEGER NOT NULL CHECK(historical >= 0),
@@ -61,7 +64,7 @@ class UsageLedger:
             self.db.execute("INSERT OR IGNORE INTO usage_counts VALUES (?,0,0)", (i,))
             self.db.execute("UPDATE usage_counts SET historical=historical+1,recent=recent+1 WHERE id=?", (i,))
             self.db.execute("INSERT INTO usage_fifo(id) VALUES (?)", (i,))
-        excess = max(0, self.db.execute("SELECT COUNT(*) FROM usage_fifo").fetchone()[0] - WINDOW_SIZE)
+        excess = max(0, self.db.execute("SELECT COUNT(*) FROM usage_fifo").fetchone()[0] - self.window_size)
         for seq, i in self.db.execute("SELECT seq,id FROM usage_fifo ORDER BY seq LIMIT ?", (excess,)).fetchall():
             self.db.execute("DELETE FROM usage_fifo WHERE seq=?", (seq,))
             self.db.execute("UPDATE usage_counts SET recent=recent-1 WHERE id=?", (i,))
@@ -91,7 +94,7 @@ class UsageLedger:
             self._bump()
 
     def snapshot(self, active_ids, *, window_size: int | None = None):
-        window_size = WINDOW_SIZE if window_size is None else window_size
+        window_size = self.window_size if window_size is None else window_size
         active = set(active_ids)
         fifo = [r[0] for r in self.db.execute("SELECT id FROM usage_fifo ORDER BY seq")]
         rows = {i: {"historical": h, "recent": r} for i, h, r in self.db.execute("SELECT * FROM usage_counts")}
