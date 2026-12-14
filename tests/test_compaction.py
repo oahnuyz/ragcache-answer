@@ -482,7 +482,7 @@ class CompactionV4Tests(unittest.TestCase):
         def respond(payload):
             with closing(CacheStore(self.root / 'copy.sqlite3', embedding_identity={},
                                     corpus_id='offline-fixture')) as other:
-                other.usage.record_helpful('concurrent-query', ['q02'])
+                other.usage.record_helpful('concurrent-query', ['q02'], 2)
             return reply(payload, synonymous=True)
 
         with self.assertRaisesRegex(ValueError, 'changed during compaction'):

@@ -20,35 +20,35 @@ class UsageTests(unittest.TestCase):
 
     def test_admission_helpful_idempotence_and_dedup(self):
         self.add('a');self.add('b');self.assertFalse(self.add('a'))
-        self.store.usage.record_helpful('q',['a','a','b'])
-        self.assertFalse(self.store.usage.record_helpful('q',['b','a']))
+        self.store.usage.record_helpful('q',['a','a','b'], 1)
+        self.assertFalse(self.store.usage.record_helpful('q',['b','a'], 1))
         s=self.snapshot()
         self.assertEqual(s['fifo'],['a','b','a','b'])
-        self.assertEqual(s['counts']['a'],{'historical':2,'recent':2})
-        with self.assertRaises(ValueError):self.store.usage.record_helpful('q',['a'])
+        self.assertEqual(s['counts']['a'],{'historical':2,'recent':2,'page_utility_sum':1})
+        with self.assertRaises(ValueError):self.store.usage.record_helpful('q',['a'], 1)
         self.assertEqual(self.snapshot(),s)
 
     def test_window_200_evicts_ids_not_queries(self):
         self.add('a');self.add('b')
-        for j in range(210):self.store.usage.record_helpful(str(j),['a','b'])
+        for j in range(210):self.store.usage.record_helpful(str(j),['a','b'],1)
         s=self.snapshot();self.assertEqual(s['n'],200)
-        self.assertEqual(s['counts']['a'],{'historical':211,'recent':100})
-        self.assertEqual(s['counts']['b'],{'historical':211,'recent':100})
+        self.assertEqual(s['counts']['a'],{'historical':211,'recent':100,'page_utility_sum':210})
+        self.assertEqual(s['counts']['b'],{'historical':211,'recent':100,'page_utility_sum':210})
 
     def test_delete_purges_without_refill_or_transfer(self):
         self.add('a');self.add('b')
-        for j in range(410):self.store.usage.record_helpful(str(j),['a'])
+        for j in range(410):self.store.usage.record_helpful(str(j),['a'],1)
         self.store.delete_many(['a'])
         s=self.snapshot();self.assertEqual(s['n'],0)
-        self.assertEqual(s['counts']['b'],{'historical':1,'recent':0})
+        self.assertEqual(s['counts']['b'],{'historical':1,'recent':0,'page_utility_sum':0})
         self.assertEqual(self.store.db.execute('SELECT historical,recent FROM usage_counts WHERE id="a"').fetchone(),(411,0))
-        with self.assertRaises(ValueError):self.store.usage.record_helpful('deleted',['a'])
+        with self.assertRaises(ValueError):self.store.usage.record_helpful('deleted',['a'], 1)
 
     def test_restart_preserves_counts_fifo_and_receipts(self):
-        self.add('a');self.store.usage.record_helpful('q',['a']);before=self.snapshot()
+        self.add('a');self.store.usage.record_helpful('q',['a'], 1);before=self.snapshot()
         self.store.close();self.store=CacheStore(self.path,embedding_identity={},corpus_id='test')
         self.assertEqual(before,self.snapshot())
-        self.assertFalse(self.store.usage.record_helpful('q',['a']))
+        self.assertFalse(self.store.usage.record_helpful('q',['a'], 1))
 
     def test_admission_failure_rolls_back_entry_and_usage(self):
         original=self.store.usage._append
@@ -66,7 +66,7 @@ class UsageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'initialization'):self.snapshot()
         events=[{'event_id':'admission:'+i,'source':'admission','ids':[i]} for i in ('b','a')]
         events.append({'event_id':'old-q','source':'backfill_helpful','ids':['a'],
-                       'route':'cache','success':True,'read_ids':['a'],'attribution_reference':'audit:q'})
+                       'hit_page':2,'route':'cache','success':True,'read_ids':['a'],'attribution_reference':'audit:q'})
         self.assertTrue(self.store.usage.initialize(events,provenance={'log_sha256':'fixture','cutoff':'before-qa'}))
         self.assertEqual(self.snapshot()['fifo'],['b','a','a'])
         self.assertFalse(self.store.usage.initialize(events,provenance={'log_sha256':'fixture','cutoff':'before-qa'}))

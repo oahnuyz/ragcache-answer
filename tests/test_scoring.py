@@ -44,3 +44,17 @@ class ScoringTests(unittest.TestCase):
         r=rank_group(['a','b'],snapshot({'a':(4,1),'b':(4,3)},120))
         self.assertEqual(r['scores']['a'],r['scores']['b'])
         self.assertEqual(r['ranked'],['b','a'])
+
+    def test_utility_and_max_anchored_ties(self):
+        s=snapshot({"a":(3,2),"b":(3,2)},4)
+        s["counts"]["a"]["page_utility_sum"]=.5
+        s["counts"]["b"]["page_utility_sum"]=2.
+        v=rank_group(["a","b"],s)
+        self.assertEqual(v["retained"],["b"])
+        self.assertAlmostEqual(v["scores"]["b"],.55)
+        self.assertAlmostEqual(v["scores"]["a"],.5125)
+        s["counts"]["b"]["page_utility_sum"]=.5+1e-14
+        self.assertEqual(rank_group(["a","b"],s)["retained"],["b"])
+        s["counts"]["b"]["page_utility_sum"]=None
+        with self.assertRaises(ValueError):
+            rank_group(["a","b"],s)

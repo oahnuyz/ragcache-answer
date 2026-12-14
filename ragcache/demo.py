@@ -52,14 +52,8 @@ class DemoTransport:
                 result = {"equivalent_groups": self._groups(body)}
             message = {"role": "assistant", "content": json.dumps(result)}
         else:
-            selected = next((row["question_id"] for row in body.get("answers", []) if row["answer"]), None)
-            ids = [row["id"] for row in body.get("questions", []) if "owner" not in row["question"].lower()]
-            if selected is not None and "select_answer" in names:
-                name, args = "select_answer", {"question_id": selected}
-            elif ids and "read_answer" in names:
-                name, args = "read_answer", {"question_ids": ids}
-            else:
-                name, args = ("next_page" if "next_page" in names else "no_reusable_answer"), {}
+            ids = [row["id"] for row in body["questions"] if "owner" not in row["question"].lower()]
+            name, args = "select_question", {"question_id": ids[0] if ids else ""}
             message = {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "demo_" + name, "type": "function", "function": {
                     "name": name, "arguments": json.dumps(args)}}]}

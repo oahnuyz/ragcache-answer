@@ -13,19 +13,16 @@ from tests.helpers import ScriptedTransport, no_match
 
 
 def last_page_turn(transport, trace):
-    client = transport.client()
-    agent = CacheAgent(client)
-    state = {"shown": 1, "candidates": [{"id": "a"}], "read_question_ids": []}
-    return client.chat([], agent._tools(state), lambda message: agent._validate(message, state),
-                       trace=trace, stage="cache_llm")
+    from ragcache.types import CacheEntry
+    return CacheAgent(transport.client()).run("q", [CacheEntry("a", "A", ("doc",), "answer")], trace)
 
 
 class BoundaryTests(unittest.TestCase):
     def test_paging_defaults_and_limits(self):
-        self.assertEqual(CacheConfig(), CacheConfig(max_candidates=60, page_size=10))
+        self.assertEqual(CacheConfig(), CacheConfig(max_candidates=120, page_size=30))
         self.assertEqual(CacheConfig(max_candidates=120).max_candidates, 120)
         self.assertEqual(CacheConfig(max_candidates=24, page_size=2).max_candidates, 24)
-        for candidates, size in ((0, 10), (121, 10), (120, 9), (25, 2), (10, 0), (10, 11)):
+        for candidates, size in ((0, 10), (True, 10), (1, -1), (3.2, 2), (10, 0), (10, False)):
             with self.subTest(candidates=candidates, size=size), self.assertRaises(ValueError):
                 CacheConfig(max_candidates=candidates, page_size=size)
 
@@ -83,8 +80,8 @@ class BoundaryTests(unittest.TestCase):
 
     def test_malformed_completion_structure_retries_at_boundary(self):
         transport = ScriptedTransport([{"choices": [None]}, no_match()])
-        _, result = last_page_turn(transport, Trace())
-        self.assertEqual(result, {"kind": "final", "terminal": "no_reusable_answer", "answer": None, "evidence": []})
+        result = last_page_turn(transport, Trace())
+        self.assertEqual((result.terminal, result.answer, result.evidence), ("no_reusable_answer", None, ()))
         self.assertEqual(len(transport.chats), 2)
 
     def test_persistent_cache_rejects_changed_embedding_identity(self):

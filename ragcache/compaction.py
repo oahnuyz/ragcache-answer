@@ -605,6 +605,15 @@ class _Run:
                 validate_groups({'content': json.dumps({'equivalent_groups': group})},
                                 snap['mapping'], snap['partitions'])
             return groups
+        # A streaming adapter can persist a validated transport response
+        # before the engine checkpoints its equivalent groups. No I/O to a
+        # model is allowed during replay.
+        restore = getattr(self.client, 'restore_compaction_response', None)
+        if restore is not None:
+            groups = restore(messages, validate, trace)
+            if groups is not None:
+                trace.save('accepted', {'fingerprint': _fingerprint(messages), 'groups': groups})
+                return groups
         starts = {e['call_id']: e for e in trace.events if e['event'] == 'api_start'}
         decisions = {e['call_id']: e['accepted'] for e in trace.events if e['event'] == 'api_decision'}
         config = self.client.config

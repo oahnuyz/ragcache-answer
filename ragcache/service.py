@@ -22,17 +22,24 @@ class CacheMiss(RuntimeError):
 
 @dataclass(frozen=True)
 class CacheConfig:
-    max_candidates: int = 60
-    page_size: int = 10
+    max_candidates: int | None = None
+    page_size: int = 30
     similarity_threshold: float | None = None
+    max_pages: int | None = None
 
     def __post_init__(self):
-        if not 1 <= self.max_candidates <= 120 or not 1 <= self.page_size <= 10:
-            raise ValueError("At most 120 candidates and 10 questions per page")
-        if self.max_candidates > self.page_size * 12:
-            raise ValueError("Candidate paging must fit in at most twelve pages")
-        if self.similarity_threshold is not None and not -1 <= self.similarity_threshold <= 1:
-            raise ValueError("Cosine threshold must be in [-1, 1]")
+        for v in (self.page_size, self.max_candidates, self.max_pages):
+            if v is not None and (type(v) is not int or v < 1):
+                raise ValueError("Page width, count and candidate limit must be positive integers")
+        if self.page_size is None or self.similarity_threshold is not None:
+            raise ValueError("Expected a page size and unfiltered cosine retrieval")
+        pages = self.max_pages or 4
+        cap = self.max_candidates or self.page_size * pages
+        actual = (cap + self.page_size - 1) // self.page_size
+        if self.max_pages is not None and actual != pages:
+            raise ValueError("Inconsistent page and candidate limits")
+        object.__setattr__(self, "max_pages", actual)
+        object.__setattr__(self, "max_candidates", cap)
 
 
 class RAGCache:
@@ -208,10 +215,10 @@ class RAGCache:
             trace.save("query_state", state)
         if state["source"] == "cache":
             helpful = state.get("helpful_history_question_ids", [])
-            recorded = self.store.usage.record_helpful(request_id, helpful)
+            recorded = self.store.usage.record_helpful(request_id, helpful, state["pages"])
             if recorded:
                 trace.emit("helpful_usage", request_id=request_id, ids=helpful)
-        self.store.record_query_completion(request_id, state["exhausted_page_cap"])
+        self.store.record_query_completion(request_id, state["exhausted_page_cap"], state["pages"])
 
     def delete(self, entry_id: str) -> None:
         if entry_id not in self.store.entries:

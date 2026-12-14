@@ -32,6 +32,7 @@ class ModelConfig:
     expected_chat_response_model: str | None = None
     expected_embedding_response_model: str | None = None
     dimensions: int | None = None
+    reasoning_effort: str | None = None
     temperature: float = 0.0
     max_tokens: int = 32000
     timeout_seconds: float = 900.0
@@ -108,8 +109,12 @@ class ModelClient:
             "model": self.config.chat_model, "messages": messages,
             "temperature": self.config.temperature, "max_tokens": self.config.max_tokens,
         }
+        if self.config.reasoning_effort:
+            payload["reasoning_effort"] = self.config.reasoning_effort
         if tools:
             payload.update(tools=tools, tool_choice="auto")
+            if stage == "cache_llm":
+                payload.update(tool_choice="required", parallel_tool_calls=False)
 
         return self._request(self.config.chat_path, payload,
                              lambda r: self.parse_chat(r, tools, validate), trace, stage, retries=retries)

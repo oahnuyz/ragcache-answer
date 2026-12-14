@@ -5,11 +5,14 @@ import math
 
 WINDOW_SIZE = 200
 KEEP_COUNT = 1
+PAGE_KAPPA = 2.0
+SCORE_EPSILON = 1e-12
 KAPPA_MIN = 80.0
 KAPPA_MAX = 160.0
 
 
-def rank_group(ids, snapshot: dict, *, window_size: int | None = None, keep: int | None = None) -> dict:
+def rank_group(ids, snapshot: dict, *, window_size: int | None = None, keep: int | None = None,
+               page_kappa: float = PAGE_KAPPA) -> dict:
     window_size = WINDOW_SIZE if window_size is None else window_size
     keep = KEEP_COUNT if keep is None else keep
     ids = sorted(set(ids))
@@ -44,7 +47,26 @@ def rank_group(ids, snapshot: dict, *, window_size: int | None = None, keep: int
         scores, mode = q, "recent_only"
     else:
         raise ValueError("Nonempty group has no admission or helpful-use records")
-    ranked = sorted(ids, key=lambda i: (-scores[i], -counts[i]["recent"], i))
+    if not math.isfinite(page_kappa) or page_kappa <= 0:
+        raise ValueError("Invalid page_kappa")
+    freq = scores
+    scores, keys = {}, {}
+    for i in ids:
+        m = counts[i]["historical"] - 1
+        utility = counts[i].get("page_utility_sum", 0.0)
+        if utility is None or not math.isfinite(utility) or not 0 <= utility <= m:
+            raise ValueError("Missing or invalid page utility")
+        scores[i] = freq[i] * (1 + 0.2 * utility / (m + page_kappa))
+        keys[i] = (m == 0, -utility / (m or 1), -counts[i]["recent"], i)
+    # Anchor each tolerance cohort at its maximum to avoid non-transitive ties.
+    order = sorted(ids, key=scores.get, reverse=True)
+    ranked = []
+    while len(ranked) < len(order):
+        start = len(ranked)
+        stop = start + 1
+        while stop < len(order) and scores[order[start]] - scores[order[stop]] <= SCORE_EPSILON:
+            stop += 1
+        ranked.extend(sorted(order[start:stop], key=keys.get))
     return {"members": ids, "ranked": ranked, "retained": ranked[:keep],
-            "scores": scores, "p": p, "q": q, "D": divergence, "kappa": kappa,
+            "scores": scores, "frequency": freq, "page_kappa": page_kappa, "p": p, "q": q, "D": divergence, "kappa": kappa,
             "recent_weight": weight, "mode": mode, "old_total": old, "recent_total": recent}

@@ -35,4 +35,4 @@ Use the same `--run-id`, trace directory, database copy, option values and code 
 
 The runtime uses 30 workers, a 25-question request limit, a 200-event recent-use window and one retained entry per confirmed group.
 
-Group-score ties are resolved by recent count and then by stable entry ID in ascending lexicographic order. When both older and recent usage exist and the 200-event window is full, recent usage carries 55.56% to 71.43% of the score. The separate 200-query fallback window measures online page-limit exhaustion.
+Use the same scoring rule for intermediate representatives and final retention. Scale the frequency score by 1 + 0.2 times the accumulated reciprocal hit page divided by the number of hits plus two. Within 1e-12 of the maximum, prefer any hits, larger average reciprocal page, greater recent count, then ascending ID. When both older and recent usage exist and the 200-event window is full, recent usage carries 55.56% to 71.43% of the score. The separate 200-query fallback window measures online page-limit exhaustion.

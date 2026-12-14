@@ -9,7 +9,7 @@ from ragcache.service import RAGCache
 from ragcache.store import CacheStore
 from ragcache.trace import Trace
 from ragcache.types import CacheEntry, RAGAnswer
-from tests.helpers import ScriptedTransport, read_answers, select
+from tests.helpers import ScriptedTransport, select
 
 
 class ReferenceTests(unittest.TestCase):
@@ -58,11 +58,11 @@ class ReferenceTests(unittest.TestCase):
             store=CacheStore(Path(tmp)/'db',embedding_identity={},corpus_id='c')
             try:
                 store.put(CacheEntry('a','q',('d',),'cache answer'),[1,0])
-                transport=ScriptedTransport([read_answers('1'), select('1')])
+                transport=ScriptedTransport([select('1')])
                 cache=RAGCache(store,self.docs,transport.client())
                 r=cache.query('q',self.backend({'q':self.record}))
                 self.assertEqual(r.answer,'cache answer');self.assertEqual(r.rag_metadata,{})
-                self.assertEqual(r.metrics['known_total_tokens'],17);self.assertEqual(self.calls,0)
+                self.assertEqual(r.metrics['known_total_tokens'],10);self.assertEqual(self.calls,0)
             finally:store.close()
     def test_fallback_query_retains_cache_cost_and_exposes_grade(self):
         with tempfile.TemporaryDirectory() as tmp:

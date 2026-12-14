@@ -2,7 +2,7 @@
 
 RAGCache (`ragcache-answer`) reuses stored answers verbatim for semantically equivalent questions in retrieval-augmented generation (RAG). It limits how much the model reads when related queries compete for a small candidate budget. When reuse is unavailable, the query goes to a RAG backend.
 
-- **Online answer reuse.** A fixed vector ranking and a state-gated four-tool Cache Agent let the model inspect and select one stored answer. Reusing an answer can avoid the retrieval and reasoning cost of a full RAG call.
+- **Online answer reuse.** The model selects a matching question from a fixed vector ranking. The service resolves its answer locally. Reusing an answer can avoid the retrieval and reasoning cost of a full RAG call.
 - **Offline LNG v4 deduplication.** An evidence-set graph, vector pruning and two separate request pools reduce redundant cache entries and bound the number of questions sent to the model per request.
 
 ## Quick start
@@ -64,26 +64,10 @@ with closing(cache.store):
 
 ## Online query flow
 
-1. Embed the user question once. Search the stored, normalized question vectors by cosine similarity and break ties by entry ID. The ranking is fixed for the query and an optional similarity threshold filters it before pagination.
-2. Show the agent each question with its one-based rank as a short string ID. With the default **10 candidates per page, 60 candidates total**, page one shows `"1"` through `"10"` and page two starts at `"11"`. These IDs stay fixed throughout the query. The maximum is **120 candidates and 12 pages**. Smaller pages also obey `max_candidates <= page_size * 12`.
-3. Apply the [Cache prompt](ragcache/prompts.py). The model compares the main question and its answer-changing conditions before reading stored answers. Each turn accepts exactly one currently available tool call. Evidence document contents are never fetched during the Cache lookup.
-
-| Tool | Available when | Effect |
-|---|---|---|
-| `read_answer(question_ids)` | At least one displayed candidate has not been inspected | Return stored answers for a nonempty list of unique, already displayed IDs. Previously inspected IDs, including those with missing or blank answers, are rejected on a repeat read. |
-| `next_page()` | More candidates remain in the fixed ranking | Reveal the next page of IDs and question texts. Previously read nonempty answers remain selectable across pages and batches. |
-| `select_answer(question_id)` | At least one nonempty answer has been read | Validate the ID against all nonempty answers read in this query. End lookup and return the chosen answer verbatim. |
-| `no_reusable_answer()` | The last available page is displayed | End lookup and route the query to the RAG backend. |
-
-For example, `read_answer({"question_ids":["2","11"]})` can read two displayed questions across pages. Its response uses the same short IDs. When the model calls `select_answer({"question_id":"2"})`, RAGCache resolves the selection to the persistent entry ID for usage credit, evidence lookup and `helpful_history_question_ids`. The query checkpoint records both IDs.
-
-| Lookup outcome | Database behavior |
-|---|---|
-| Cache hit on page 1 | Return the stored answer without admitting a new cache entry. Credit the selected historical ID once. |
-| Cache hit after viewing two or more pages | Admit the current question and the exact selected answer. Copy the selected entry's evidence IDs for its LNG attachment and credit the selected historical ID. |
-| No usable answer | Use the RAG result and admit its answer and evidence IDs. Reuse the query embedding for admission. With zero candidates, the agent skips the conversation and the query goes directly to the backend. |
-
-SQLite stores question/answer entries, evidence IDs, vectors, usage events and compaction commit receipts. The in-memory LNG is rebuilt from the entries on open and updated as entries are inserted or deleted.
+1. Rank all cached questions by decreasing cosine similarity, breaking ties by stable entry ID. The default configuration uses 30 questions per page, up to four pages. Configure `max_pages` or set an explicit candidate limit. Both modes use unfiltered retrieval.
+2. Each call receives the query and one page of questions. Short string IDs denote absolute ranks. Only `select_question(question_id)` is available. An empty string advances to a fresh page or routes to RAG at the end. Earlier choices expire. The model never sees stored answers, prior turns or prior reasoning.
+3. A valid rank returns its stored answer verbatim. Page-one hits refresh usage. Deeper hits first admit a new entry with inherited evidence, then credit the selected entry. An empty cache or a terminal refusal routes to RAG. Invalid tool responses trigger retries and can never authorize fallback.
+4. For a one-shot comparison use `CacheConfig(page_size=120, max_pages=1)`. The separate experiment adapter binds the frozen prompts and handles delayed grades. Production rejects unresolved answers.
 
 ## Offline LNG v4 compaction
 
@@ -109,26 +93,28 @@ q_i = R_i / sum_j(R_j)
 D = 0.5 * sum_i(abs(p_i - q_i))
 kappa = 160 - 80 * D
 lambda = n / (n + kappa)
-score_i = (1 - lambda) * p_i + lambda * q_i
+F_i = (1 - lambda) * p_i + lambda * q_i
+U_i = sum(1 / page for each hit)
+score_i = F_i * (1 + 0.2 * U_i / (H_i - 1 + 2))
 ```
 
-Here `n` is the number of use IDs in the frozen recent window. When the window is full and both distributions exist, the recent weight ranges from 55.56% to 71.43%. If only one distribution exists, use it alone. Higher scores win, followed by higher recent counts and lexicographic entry ID. See [LNG v4 design and recovery](docs/lng_compaction.md) for request envelopes and recovery details.
+Here `n` is the number of use IDs in the frozen recent window. When the window is full and both distributions exist, the recent weight ranges from 55.56% to 71.43%. If only one distribution exists, use it alone. Within 1e-12 of the group maximum prefer entries with hits, then larger mean reciprocal hit page, higher recent count and ascending entry ID. See [LNG v4 design and recovery](docs/lng_compaction.md) for request envelopes and recovery details.
 
 ### Page-limit exhaustion
 
 `cache.stats()` and CLI `stats` report two independent windows. `usage_window_events` counts the most recent 200 use IDs for retention. `k_window_queries` counts up to 200 completed online queries in completion order. A query contributes one to the exhaustion numerator when the model reaches the configured page cap, requests fallback, and another eligible candidate exists beyond the cap. The extra candidate is used only for this check. Empty retrieval and natural exhaustion contribute zero. `recent_query_count` is the denominator and `recent_fallback_rate` is the fraction, or `null` for an empty window. Each completed request ID contributes once.
 
-The example configurations use a cosine threshold of 0.30. Open frozen stores with `CacheStore(..., read_only=True)` for evaluation. Use `immutable=True` only for a closed, checkpointed snapshot. Read-only queries return their terminal decision and exhaustion flag and leave usage, entries and query statistics untouched. Open older 400-event stores read-only for inspection. Rebuild the event ledger in a separate database when changing window sizes.
+The query window reports mean extra pages L, deep-page fraction D and exhaustion fraction K. These statistics do not trigger compaction. Schema v2 stores a single REAL page utility accumulator per entry. Older snapshots expose missing page history explicitly and must be rebuilt separately. Open frozen stores with `CacheStore(..., read_only=True)` for evaluation. Use `immutable=True` only for a closed, checkpointed snapshot. Read-only queries return their terminal decision and exhaustion flag and leave usage, entries and query statistics untouched. Open older 400-event stores read-only for inspection. Rebuild the event ledger in a separate database when changing window sizes.
 
 ## Model gateway protocol
 
 | Operation | Request and response |
 |---|---|
-| Chat | The default path is `/v1/chat/completions`. The JSON payload contains `model`, `messages`, `temperature`, `max_tokens` and, for tool-capable turns, `tools` plus `tool_choice: "auto"`. The response uses `choices[0].message` and `finish_reason`. Return function calls with an ID, a name and JSON-encoded arguments. |
+| Chat | The default path is `/v1/chat/completions`. The JSON payload contains `model`, `messages`, `temperature`, `max_tokens` and, for cache lookup, one required tool with parallel calls disabled. The response uses `choices[0].message` and `finish_reason`. Return function calls with an ID, a name and JSON-encoded arguments. |
 | Embedding | The default path is `/v1/embeddings`. The `multimodal` format uses one `{"type":"text","text":"..."}` item in `input`. The `openai` format uses one text string in an array. Return one finite, nonzero vector in `data[0].embedding`. |
 | Model identity and usage | Optional expected response model IDs and embedding dimensions can be set in `models`. Report input, output and total tokens under `usage`. Unknown usage remains distinguishable from zero. |
 
-The built-in transport expects non-streaming JSON responses and uses bearer authentication. It sends no explicit thinking or reasoning-effort parameter. A caller can implement a different transport by exposing `post(path, payload)` and returning the same response object.
+The built-in transport expects non-streaming JSON responses and uses bearer authentication. It sends `reasoning_effort` when configured. The experiment adapter uses `responses_payload` for streaming Responses requests with one required tool and xhigh effort. A caller can implement a different transport by exposing `post(path, payload)` and returning the same response object.
 
 ## RISE and frozen baselines
 
@@ -148,7 +134,7 @@ The public trace summary records all actual requests, including retries, and exp
 
 | Module | Responsibility |
 |---|---|
-| [`ragcache/service.py`](ragcache/service.py), [`ragcache/agent.py`](ragcache/agent.py), [`ragcache/prompts.py`](ragcache/prompts.py) | Public API, query flow, state-gated tools, versioned model prompts |
+| [`ragcache/service.py`](ragcache/service.py), [`ragcache/agent.py`](ragcache/agent.py), [`ragcache/prompts.py`](ragcache/prompts.py) | Public API, query flow, question selection, versioned model prompts |
 | [`ragcache/compaction.py`](ragcache/compaction.py), [`ragcache/compaction_planning.py`](ragcache/compaction_planning.py) | LNG v4 scheduler, journal, vector pruning and packed request validation |
 | [`ragcache/lng.py`](ragcache/lng.py), [`ragcache/store.py`](ragcache/store.py) | Evidence-set graph and transactional SQLite storage |
 | [`ragcache/scoring.py`](ragcache/scoring.py), [`ragcache/usage.py`](ragcache/usage.py) | Retention score and recent-use ledger |

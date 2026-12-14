@@ -73,6 +73,9 @@ class CacheStore:
                     probe = _read_connection(file, immutable=not wal.exists())
                     try:
                         self._require_current_window(_stored_window(probe))
+                        if probe.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
+                            if probe.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone() != ("2",):
+                                raise ValueError("Legacy store lacks hit pages; rebuild a separate copy")
                     finally:
                         probe.close()
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -104,14 +107,17 @@ class CacheStore:
                 run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS query_completion_receipts (
-                seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL,
+                seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, pages_viewed INTEGER NOT NULL,
                 exhausted_page_cap INTEGER NOT NULL CHECK (exhausted_page_cap IN (0, 1))
             );
             """)
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('usage_window_size', ?)",
                                 (json.dumps(WINDOW_SIZE),))
-        self._bind("schema_version", 1)
+        self.legacy_pages_missing = self.read_only and self._metadata("schema_version") != 2
+        if not self.legacy_pages_missing:
+            self._bind("schema_version", 2)
+            self._bind("scoring_version", "page-utility-v1")
         self._bind("embedding_identity", embedding_identity)
         self._bind("corpus_id", corpus_id)
         self.usage = UsageLedger(self.db, window_size=window or WINDOW_SIZE, read_only=self.read_only)
@@ -150,35 +156,39 @@ class CacheStore:
     def query_only(self) -> bool:
         return self.read_only or bool(self.db.execute("PRAGMA query_only").fetchone()[0])
 
-    def record_query_completion(self, request_id: str, exhausted_page_cap: bool) -> bool:
+    def record_query_completion(self, request_id: str, exhausted_page_cap: bool, pages_viewed: int) -> bool:
         """Record a successful query once in completion order, independently of usage events."""
         if not isinstance(request_id, str) or not request_id or type(exhausted_page_cap) is not bool:
             raise ValueError("A query completion needs a nonempty request ID and a boolean flag")
+        if type(pages_viewed) is not int or pages_viewed < 0 or (exhausted_page_cap and not pages_viewed):
+            raise ValueError("Invalid page count")
         if self.query_only:
             return False
         with self.db:
             inserted = self.db.execute(
-                "INSERT INTO query_completion_receipts(request_id, exhausted_page_cap) VALUES (?, ?) "
-                "ON CONFLICT(request_id) DO NOTHING", (request_id, exhausted_page_cap))
+                "INSERT INTO query_completion_receipts(request_id, exhausted_page_cap, pages_viewed) VALUES (?, ?, ?) "
+                "ON CONFLICT(request_id) DO NOTHING", (request_id, exhausted_page_cap, pages_viewed))
             if inserted.rowcount:
                 return True
             previous = self.db.execute(
-                "SELECT exhausted_page_cap FROM query_completion_receipts WHERE request_id=?",
-                (request_id,)).fetchone()[0]
-            if previous != exhausted_page_cap:
+                "SELECT exhausted_page_cap,pages_viewed FROM query_completion_receipts WHERE request_id=?",
+                (request_id,)).fetchone()
+            if previous != (exhausted_page_cap, pages_viewed):
                 raise ValueError("Query completion receipt reused with a different outcome")
             return False
 
     def fallback_stats(self) -> dict:
         """Read the most recent completed queries; keep old receipts for replay idempotence."""
-        count, rate = 0, None
+        count, rate, extra, deep = 0, None, None, None
         if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                            "AND name='query_completion_receipts'").fetchone():
-            count, rate = self.db.execute(
-                "SELECT COUNT(*), AVG(exhausted_page_cap) FROM "
-                "(SELECT exhausted_page_cap FROM query_completion_receipts ORDER BY seq DESC LIMIT ?)",
+            page = "NULL" if self.legacy_pages_missing else "pages_viewed"
+            count, rate, extra, deep = self.db.execute(
+                "SELECT COUNT(*), AVG(exhausted_page_cap), AVG(max(p-1,0)), AVG(p>=2) FROM "
+                f"(SELECT exhausted_page_cap, {page} AS p FROM query_completion_receipts ORDER BY seq DESC LIMIT ?)",
                 (K_WINDOW_QUERIES,)).fetchone()
-        return {"k_window_queries": K_WINDOW_QUERIES, "recent_query_count": count, "recent_fallback_rate": rate}
+        return {"k_window_queries": K_WINDOW_QUERIES, "recent_query_count": count, "recent_fallback_rate": rate,
+                "L": extra, "D": deep, "K": rate, "legacy_pages_missing": self.legacy_pages_missing}
 
     @property
     def corpus_id(self) -> str:

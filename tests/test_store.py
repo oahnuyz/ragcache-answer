@@ -22,16 +22,17 @@ class StoreWindowTests(unittest.TestCase):
             self.assertIsNone(store.fallback_stats()["recent_fallback_rate"])
             store.put(CacheEntry("a", "question", ("doc",)), [1])
             for index in range(205):
-                self.assertTrue(store.record_query_completion(str(index), index < 105))
+                self.assertTrue(store.record_query_completion(str(index), index < 105, 2))
             self.assertEqual(store.usage.snapshot(store.entries)["fifo"], ["a"])
         with self.open() as store:
-            self.assertFalse(store.record_query_completion("0", True))
+            self.assertFalse(store.record_query_completion("0", True, 2))
             with self.assertRaisesRegex(ValueError, "different outcome"):
-                store.record_query_completion("0", False)
+                store.record_query_completion("0", False, 2)
             self.assertEqual(store.fallback_stats(), {"k_window_queries": 200, "recent_query_count": 200,
-                                                     "recent_fallback_rate": .5})
+                                                     "recent_fallback_rate": .5, "L": 1, "D": 1, "K": .5,
+                                                     "legacy_pages_missing": False})
             store.db.execute("PRAGMA query_only=ON")
-            self.assertFalse(store.record_query_completion("evaluation", True))
+            self.assertFalse(store.record_query_completion("evaluation", True, 1))
             self.assertEqual(store.fallback_stats()["recent_fallback_rate"], .5)
 
     def test_explicit_and_unversioned_legacy_are_readable_and_never_written(self):
@@ -60,7 +61,7 @@ class StoreWindowTests(unittest.TestCase):
                     self.assertTrue(store.query_only)
                     self.assertEqual(store.usage.snapshot(store.entries)["window_size"], 400)
                     self.assertEqual(store.fallback_stats()["recent_query_count"], 0)
-                    self.assertFalse(store.record_query_completion("q", True))
+                    self.assertFalse(store.record_query_completion("q", True, 1))
                     with self.assertRaises(sqlite3.OperationalError):
                         store.db.execute("DELETE FROM entries")
                 self.assertEqual(self.path.read_bytes(), original)
@@ -81,3 +82,15 @@ class StoreWindowTests(unittest.TestCase):
             with self.open(read_only=True):
                 pass
         self.assertFalse(self.path.exists())
+
+    def test_schema_one_200_is_inspection_only(self):
+        with self.open() as store:
+            store.db.execute("UPDATE metadata SET value='1' WHERE key='schema_version'")
+            store.db.commit()
+        data = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy store"):
+            with self.open():
+                self.fail("opened schema 1 for writes")
+        with self.open(read_only=True) as store:
+            self.assertTrue(store.fallback_stats()["legacy_pages_missing"])
+        self.assertEqual(data, self.path.read_bytes())

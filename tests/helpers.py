@@ -15,16 +15,12 @@ def completion(value=None, *, calls=None, raw=None, finish=None):
             "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
 
 
-def read_answers(*ids):
-    return completion(calls=[("read_answer", {"question_ids": list(ids)})])
-
-
 def select(question_id):
-    return completion(calls=[("select_answer", {"question_id": question_id})])
+    return completion(calls=[("select_question", {"question_id": question_id})], raw="")
 
 
 def no_match():
-    return completion(calls=[("no_reusable_answer", {})])
+    return select("")
 
 
 class ScriptedTransport:

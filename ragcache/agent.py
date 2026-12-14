@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 
-from .models import InvalidOutput, ModelClient, unique_ids
-from .prompts import CACHE_SYSTEM, LAST_PAGE, PROMPT_VERSION
+from .models import InvalidOutput, ModelClient
+from .prompts import CACHE_SYSTEM, PROMPT_VERSION
 from .trace import Trace
 from .types import CacheEntry
 
@@ -45,174 +46,89 @@ class CacheOutcome:
     helpful_history_question_ids: tuple[str, ...] = ()
 
 
+SELECT = {
+    "name": "select_question", "strict": True,
+    "parameters": {"type": "object", "properties": {"question_id": {"type": "string"}},
+                   "required": ["question_id"], "additionalProperties": False},
+}
+
+
+def page_input(query, questions):
+    """Only local ranks and questions cross the model boundary."""
+    return json.dumps({"query": query, "questions": [
+        {"id": row["id"], "question": row["question"]} for row in questions
+    ]}, ensure_ascii=False, separators=(",", ":"))
+
+
+def responses_payload(query, questions, *, model, effort="xhigh"):
+    return dict(model=model, reasoning=dict(effort=effort), store=False, stream=True,
+                instructions=CACHE_SYSTEM,
+                input=[dict(role="user", content=page_input(query, questions))],
+                tools=[dict(type="function", **SELECT)], parallel_tool_calls=False,
+                tool_choice="required")
+
+
+def parse_selection(args, allowed):
+    if not isinstance(args, dict) or set(args) != {"question_id"}:
+        raise InvalidOutput("Expected a single question_id")
+    key = args["question_id"]
+    if not isinstance(key, str) or (key and key not in allowed):
+        raise InvalidOutput("Expected a rank on this page or the empty string")
+    return key
+
+
 class CacheAgent:
     prompt_version = PROMPT_VERSION
     system_prompt = CACHE_SYSTEM
-    last_page_instruction = LAST_PAGE
-    read_tool = {"type": "function", "function": {
-        "name": "read_answer",
-        "description": "Read stored answers in one batch. Include only unread displayed questions individually confirmed equivalent to the user's question. Call alone, never with another tool, and never with an empty list.",
-        "parameters": {"type": "object", "properties": {
-            "question_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True}},
-            "required": ["question_ids"], "additionalProperties": False}}}
-    next_tool = {"type": "function", "function": {
-        "name": "next_page", "description": "View the next page of candidate question IDs and texts. Call alone when no displayed candidate is reusable yet.",
-        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
-    select_tool = {"type": "function", "function": {
-        "name": "select_answer",
-        "description": "Finish searching and reuse the stored answer of one previously read non-empty candidate question exactly as stored.",
-        "parameters": {"type": "object", "properties": {"question_id": {"type": "string"}},
-                       "required": ["question_id"], "additionalProperties": False}}}
-    no_reusable_tool = {"type": "function", "function": {
-        "name": "no_reusable_answer",
-        "description": "Finish searching on the last available page when no displayed candidate has a reusable stored answer.",
-        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
 
-    def __init__(self, client: ModelClient, page_size: int = 10):
+    def __init__(self, client: ModelClient, page_size: int = 30):
         self.client = client
         self.page_size = page_size
 
     def run(self, question: str, candidates: list[CacheEntry], trace: Trace) -> CacheOutcome:
-        state = trace.load("cache_state")
-        if state is None:
-            state = {
-                "question": question,
-                "candidates": [{**asdict(entry), "display_id": str(rank)}
-                               for rank, entry in enumerate(candidates, start=1)],
-                "shown": 0, "pages": 0, "read_question_ids": [], "messages": [],
-                "pending": [], "next_tool": 0,
-            }
-            if not candidates:
+        signature = hashlib.sha256(json.dumps([
+            self.prompt_version, question, self.page_size, [asdict(c) for c in candidates]
+        ], sort_keys=True).encode()).hexdigest()
+        state = trace.load("cache_state") or {"signature": signature, "next": 0}
+        if state.get("signature") != signature:
+            raise ValueError("Cache checkpoint belongs to a different ranking or protocol")
+        while "outcome" not in state:
+            start = state["next"]
+            if start >= len(candidates):
                 state["outcome"] = asdict(CacheOutcome(None, (), 0, "empty_candidates"))
             else:
-                page = self._next_page(state)
-                state["messages"] = [
-                    {"role": "system", "content": self.system_prompt},
-                    {"role": "user", "content": json.dumps({"question": question, **page}, ensure_ascii=False)},
-                ]
+                stop = min(start + self.page_size, len(candidates))
+                page = start // self.page_size + 1
+                rows = {str(i + 1): candidates[i] for i in range(start, stop)}
+                shown = [{"id": key, "question": row.question} for key, row in rows.items()]
+                messages = [{"role": "system", "content": self.system_prompt},
+                            {"role": "user", "content": page_input(question, shown)}]
+
+                def validate(message):
+                    calls = tool_calls(message, {"select_question"})
+                    if (len(calls) != 1 or not calls[0]["id"]
+                            or str(message.get("content") or "").strip()):
+                        raise InvalidOutput("Call select_question exactly once without other output")
+                    key = parse_selection(calls[0]["args"], rows)
+                    if key:
+                        row = rows[key]
+                        if (not isinstance(row.answer, str) or not row.answer.strip()
+                                or row.answer == "deferred_independent_distractor"
+                                or row.metadata.get("grade_status") == "pending"
+                                or row.source == "deferred_independent_distractor"):
+                            raise InvalidOutput("The selected answer is unavailable")
+                    return key
+
+                _, key = self.client.chat(messages, [{"type": "function", "function": SELECT}],
+                                          validate, trace=trace, stage="cache_llm", retries=4)
+                state["next"] = stop
+                if key:
+                    row = rows[key]
+                    state["outcome"] = asdict(CacheOutcome(
+                        row.answer, row.evidence if page > 1 else (), page, "select_question", (row.id,)))
+                elif stop == len(candidates):
+                    state["outcome"] = asdict(CacheOutcome(None, (), page, "no_reusable_answer"))
             trace.save("cache_state", state)
-        if state["question"] != question:
-            raise ValueError("Cache conversation belongs to a different question")
-        if state["messages"] and state["messages"][0]["content"] != self.system_prompt:
-            raise ValueError("Cache conversation belongs to a different prompt")
-
-        while "outcome" not in state:
-            # A resumed process finishes only the pending, uncommitted tools.
-            while state["next_tool"] < len(state["pending"]):
-                call = state["pending"][state["next_tool"]]
-                with trace.span("cache_tool", tool=call["name"]):
-                    if call["name"] == "next_page":
-                        output = self._next_page(state)
-                    else:
-                        output = self._read(state, call["args"]["question_ids"])
-                state["messages"].append({"role": "tool", "tool_call_id": call["id"],
-                                          "content": json.dumps(output, ensure_ascii=False)})
-                state["next_tool"] += 1
-                trace.emit("tool", stage="cache", call=call, output=output)
-                trace.save("cache_state", state)
-
-            specs = self._tools(state)
-            message, decision = self.client.chat(
-                state["messages"], specs, lambda m: self._validate(m, state),
-                trace=trace, stage="cache_llm", retries=3,
-            )
-            state["messages"].append(message)
-            if decision["kind"] == "tools":
-                state.update(pending=decision["calls"], next_tool=0)
-            else:
-                state["outcome"] = asdict(CacheOutcome(decision["answer"], tuple(decision["evidence"]), state["pages"], decision["terminal"],
-                                                       tuple(decision.get("helpful_history_question_ids", []))))
-            trace.save("cache_state", state)
-        outcome = state["outcome"]
-        terminal = outcome.get("terminal")
-        if terminal is None:
-            # Older agent checkpoints retain the validated final tool message.
-            terminal = (state["messages"][-1]["tool_calls"][0]["function"]["name"]
-                        if state["candidates"] else "empty_candidates")
-        if terminal not in ("select_answer", "no_reusable_answer", "empty_candidates"):
-            raise ValueError("Cache checkpoint has no valid terminal decision")
-        return CacheOutcome(outcome["answer"], tuple(outcome["evidence"]), outcome["pages_viewed"], terminal,
-                            tuple(outcome.get("helpful_history_question_ids", [])))
-
-    def _has_next(self, state: dict) -> bool:
-        return state["shown"] < len(state["candidates"])
-
-    def _next_page(self, state: dict) -> dict:
-        start = state["shown"]
-        stop = min(start + self.page_size, len(state["candidates"]))
-        state["shown"] = stop
-        state["pages"] += 1
-        page = {"page": state["pages"], "questions": [
-            {"id": display_id, "question": row["question"]}
-            for display_id, row in self._displayed_entries(state, start).items()],
-            "has_next": self._has_next(state)}
-        if not self._has_next(state):
-            page["instruction"] = self.last_page_instruction
-        return page
-
-    @staticmethod
-    def _displayed_entries(state, start=0):
-        # Older checkpoints already presented entry IDs to the model.
-        return {row.get("display_id", row["id"]): row
-                for row in state["candidates"][start:state["shown"]]}
-
-    def _unread_ids(self, state: dict) -> set[str]:
-        inspected = set(state.get("inspected_answer_ids", []))
-        return {display_id for display_id, row in self._displayed_entries(state).items()
-                if row["id"] not in inspected}
-
-    def _tools(self, state: dict) -> list[dict]:
-        tools = []
-        has_next = self._has_next(state)
-        if self._unread_ids(state):
-            tools.append(self.read_tool)
-        if has_next:
-            tools.append(self.next_tool)
-        if state["read_question_ids"]:
-            tools.append(self.select_tool)
-        if not has_next:
-            tools.append(self.no_reusable_tool)
-        return tools
-
-    def _read(self, state: dict, question_ids: list[str]) -> dict:
-        displayed = self._displayed_entries(state)
-        answers = []
-        available = []
-        for question_id in question_ids:
-            row = displayed[question_id]
-            answer = row.get("answer")
-            if isinstance(answer, str) and answer.strip():
-                available.append(row["id"])
-            else:
-                answer = None
-            answers.append({"question_id": question_id, "answer": answer})
-        state["read_question_ids"].extend(available)
-        state.setdefault("inspected_answer_ids", []).extend(displayed[i]["id"] for i in question_ids)
-        return {"answers": answers}
-
-    def _validate(self, message: dict, state: dict) -> dict:
-        allowed = {tool["function"]["name"] for tool in self._tools(state)}
-        calls = tool_calls(message, allowed)
-        if len(calls) != 1:
-            raise InvalidOutput("Call exactly one available tool at a time")
-        name, args = calls[0]["name"], calls[0]["args"]
-        if name == "read_answer":
-            if set(args) != {"question_ids"}:
-                raise InvalidOutput("read_answer takes only question_ids")
-            unique_ids(args["question_ids"], self._unread_ids(state))
-            return {"kind": "tools", "calls": calls}
-        if name == "select_answer":
-            if set(args) != {"question_id"}:
-                raise InvalidOutput("select_answer takes only question_id")
-            question_id = args["question_id"]
-            row = self._displayed_entries(state).get(question_id) if isinstance(question_id, str) else None
-            if row is None or row["id"] not in state["read_question_ids"]:
-                raise InvalidOutput("Select only a non-empty stored answer you have read")
-            return {"kind": "final", "terminal": name, "answer": row["answer"],
-                    "evidence": list(row["evidence"]) if state["pages"] >= 2 else [],
-                    "helpful_history_question_ids": [row["id"]]}
-        if args:
-            raise InvalidOutput(f"{name} takes no arguments")
-        if name == "next_page":
-            return {"kind": "tools", "calls": calls}
-        return {"kind": "final", "terminal": name, "answer": None, "evidence": []}
+        out = state["outcome"]
+        return CacheOutcome(out["answer"], tuple(out["evidence"]), out["pages_viewed"],
+                            out["terminal"], tuple(out["helpful_history_question_ids"]))
