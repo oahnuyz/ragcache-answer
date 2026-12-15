@@ -11,29 +11,11 @@ except ImportError:
     np = None
 
 from .models import InvalidOutput, json_content
-from .prompts import COMPACT_SYSTEM
+from .prompts import PACKED_FLAT_SYSTEM, PACKED_PARTITIONED_SYSTEM
 
 THRESHOLD = 0.35
 REQUEST_LIMIT = 25
 PAIR_PART_LIMIT = 12
-
-_FLAT_RULE = "没有 partitions 时正常比较全部输入问题。"
-_PARTITION_RULE = (
-    "如果输入包含 partitions，各分组内部已经处理过，已确认的同义问题只展示一个代表；\n"
-    "仅寻找跨分组的重复，不重复进行分组内部比较。" + _FLAT_RULE + "\n\n"
-)
-_CORE = COMPACT_SYSTEM.split("\n只输出 JSON", 1)[0]
-_PACKED_RESULTS = """
-只输出 JSON {"results":[{"task_id":1,"equivalent_groups":[[1,4]]}]}，不输出解释。
-每个输入 task_id 必须恰好返回一次。仅使用本子任务中的整数问题 ID，禁止跨 task_id 合并。
-每组至少两个不同 ID，同一 ID 不得出现在多个组。没有确认重复时返回空数组。
-"""
-PACKED_FLAT_SYSTEM = _CORE.replace(_PARTITION_RULE, "") + """
-输入为 {"tasks":[{"task_id":1,"questions":[...]}]}，每个子任务相互独立。
-在该子任务的全部问题中寻找等价组。""" + _PACKED_RESULTS
-PACKED_PARTITIONED_SYSTEM = _CORE.replace(_FLAT_RULE, "") + """
-输入为 {"tasks":[{"task_id":1,"questions":[...],"partitions":[...]}]}，每个子任务相互独立。
-每个子任务的分组内部已处理，只找该子任务内跨分组的重复。""" + _PACKED_RESULTS
 
 
 def validate_groups(message, mapping, partitions=None):

@@ -12,7 +12,11 @@ LNG v4 compares question texts in a graph of evidence sets. SQLite records the e
 
 The scheduler maintains two ready pools, one for flat node or chunk tasks and one for partitioned edge or merge tasks. A packed request never mixes the two pools. It contains at most 25 questions across all subtasks and combines only snapshots with disjoint `lease_nodes`. Snapshots use request-local integer question IDs and include the maps needed to expand a representative to the currently active members it stands for.
 
-A single task uses the verbatim `COMPACT_SYSTEM` prompt and expects an object such as `{"equivalent_groups":[[1,2]]}`. A pack has a `tasks` array and expects a `results` array with exactly one row for each task. For example, one response can accept an equivalence group in one task and return no groups in another.
+P2 compares the active requests. The same core answer must fully resolve each question in a group. Differences in detail are acceptable when shared context establishes the detail. Keep separate questions whose targets, conditions, directions, independent subquestions or required outputs change the answer.
+
+Flat tasks use `COMPACT_SYSTEM` or `PACKED_FLAT_SYSTEM`. Cross-node and cross-chunk tasks use `COMPACT_EDGE_SYSTEM` or `PACKED_PARTITIONED_SYSTEM` to require groups spanning at least two partitions. All four prompts share the same decision rule. A packed response keeps each task independent.
+
+A single task uses its corresponding prompt and expects an object such as `{"equivalent_groups":[[1,2]]}`. A pack has a `tasks` array and expects a `results` array with exactly one row for each task. For example, one response can accept an equivalence group in one task and return no groups in another.
 
 ```json
 {"results":[{"task_id":1,"equivalent_groups":[[1,2]]},{"task_id":2,"equivalent_groups":[]}]}

@@ -17,7 +17,7 @@ from .compaction_planning import (
     packed_messages, validate_groups, validate_packed_groups, VectorSimilarity,
 )
 from .models import InvalidOutput
-from .prompts import COMPACT_SYSTEM
+from .prompts import COMPACT_SYSTEM, COMPACT_EDGE_SYSTEM
 from .scoring import KEEP_COUNT, WINDOW_SIZE, rank_group
 from .trace import Trace, implementation_signature
 
@@ -406,7 +406,7 @@ class _Run:
                 {'id': j, 'question_ids': [int(i) for i, part in partitions.items() if part == [j]]}
                 for j in range(len(parts))
             ]
-        value = {'messages': [{'role': 'system', 'content': COMPACT_SYSTEM},
+        value = {'messages': [{'role': 'system', 'content': COMPACT_EDGE_SYSTEM if cross else COMPACT_SYSTEM},
                               {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
                  'mapping': mapping, 'partitions': partitions if cross else None,
                  'lease_nodes': sorted(set(task['nodes']) | {

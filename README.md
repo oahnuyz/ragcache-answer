@@ -81,7 +81,7 @@ An LNG node represents one exact evidence-ID set. A Hasse edge joins a set to a 
 | Recovery and commit | Incremental union-find tracks equivalence classes. The scheduler writes a journal of state transitions and saves a full snapshot every 1,000 updates. Recovery validates the configuration, replays the journal and reuses compatible accepted receipts before committing deletions and updating the graph. |
 | Optional NumPy fast path | `VectorSimilarity` uses tiled float64 matrix products. It recomputes scores in the `8 * eps * dimension` threshold margin with `math.fsum`. Without NumPy it uses the same scalar comparison throughout. |
 
-A compaction run uses **30 workers** and keeps **one entry per confirmed equivalence group**. Similarity only selects comparisons. The model must confirm equivalence before a union is applied.
+A compaction run uses **30 workers** and keeps **one entry per confirmed equivalence group**. Similarity only selects comparisons. The P2 compaction prompt asks whether one core answer fully resolves every active request in a group. The model must confirm equivalence before a union is applied. Online question selection uses its own prompt.
 
 ### Which entry survives
 
