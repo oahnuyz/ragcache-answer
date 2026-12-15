@@ -242,7 +242,7 @@ def _is_format_error(exc):
 class _Run:
     def __init__(self, store, graph, client, trace, configuration, state):
         self.store, self.graph, self.client, self.trace = store, graph, client, trace
-        self.similarity = VectorSimilarity(store.vectors)
+        self.similarity = VectorSimilarity(store.vectors, threshold=configuration.get('embedding_threshold', THRESHOLD))
         self.children = getattr(trace, '_compact_v4_children', {})
         trace._compact_v4_children = self.children
         if state is None:
@@ -752,13 +752,14 @@ class _Run:
                                 [key for key, t in self.tasks.items() if t['status'] == 'skipped'], summaries)
 
 
-def compact(store, graph, client, *, expand=True, workers=WORKERS, trace=None, retry_failed=False):
+def compact(store, graph, client, *, expand=True, workers=WORKERS, trace=None, retry_failed=False,
+            compaction_similarity_threshold=THRESHOLD):
     """Compact an independent writable copy of the initial store with 30 workers."""
     if type(workers) is not int or workers != WORKERS:
         raise ValueError(f'LNG v4 requires exactly {WORKERS} workers')
     trace = trace or Trace()
     configuration = {'algorithm': 'lng_v4', 'expand': expand, 'workers': workers,
-                     'embedding_threshold': THRESHOLD, 'request_limit': REQUEST_LIMIT,
+                     'embedding_threshold': compaction_similarity_threshold, 'request_limit': REQUEST_LIMIT,
                      'keep': KEEP_COUNT, 'window_size': WINDOW_SIZE, 'prompt_sha256': hashlib.sha256(COMPACT_SYSTEM.encode()).hexdigest(),
                      'model': asdict(client.config), 'implementation': implementation_signature()}
     state = trace.load('compact_state')

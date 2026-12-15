@@ -13,7 +13,15 @@ except ImportError:
 from .models import InvalidOutput, json_content
 from .prompts import PACKED_FLAT_SYSTEM, PACKED_PARTITIONED_SYSTEM
 
-THRESHOLD = 0.35
+THRESHOLD = 0.30
+
+
+def cosine_threshold(value):
+    if type(value) not in (int, float) or not -1 <= value <= 1:
+        raise ValueError("Cosine threshold must be a finite number in [-1, 1]")
+    return float(value)
+
+
 REQUEST_LIMIT = 25
 PAIR_PART_LIMIT = 12
 
@@ -44,12 +52,13 @@ class VectorSimilarity:
 
     TILE_SIZE = 256
 
-    def __init__(self, vectors, *, use_numpy=True):
+    def __init__(self, vectors, *, use_numpy=True, threshold=THRESHOLD):
+        self.threshold = cosine_threshold(threshold)
         self.vectors = vectors
         self.numpy = np if use_numpy else None
 
     def above(self, a, b):
-        return math.fsum(x * y for x, y in zip(self.vectors[a], self.vectors[b])) >= THRESHOLD
+        return math.fsum(x * y for x, y in zip(self.vectors[a], self.vectors[b])) >= self.threshold
 
     def pairs(self, left, right=None):
         symmetric = right is None
@@ -71,12 +80,12 @@ class VectorSimilarity:
         for i in range(0, len(left), tile):
             for j in range(i if symmetric else 0, len(right), tile):
                 scores = x[i:i + tile] @ y[j:j + tile].T
-                hits = scores >= THRESHOLD - margin
+                hits = scores >= self.threshold - margin
                 if symmetric and i == j:
                     hits = array.triu(hits, 1)
                 for u, v in zip(*array.nonzero(hits)):
                     a, b = left[i + u], right[j + v]
-                    if scores[u, v] > THRESHOLD + margin or self.above(a, b):
+                    if scores[u, v] > self.threshold + margin or self.above(a, b):
                         yield a, b
 
 

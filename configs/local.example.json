@@ -11,7 +11,12 @@
     "embedding_path": "/v1/embeddings",
     "embedding_format": "multimodal"
   },
-  "cache": {"max_pages": 4, "page_size": 30},
+  "cache": {
+    "max_pages": 4,
+    "page_size": 30,
+    "retrieval_similarity_threshold": 0.30,
+    "compaction_similarity_threshold": 0.30
+  },
   "manifest": "../examples/documents.jsonl",
   "corpus_id": "atlas-fixture-v1",
   "database": "../runs/local/cache.sqlite3",

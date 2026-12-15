@@ -9,7 +9,7 @@ python3 -m ragcache demo --directory /tmp/ragcache_demo_check
 
 Use a fresh demo directory and remove it after checking the output. The demo reports a RAG-backed cold query, a Cache hit with a verbatim answer and LNG v4 compaction from five entries to two. Its two duplicate groups exercise the packed response envelope.
 
-Run the suite again in a Python environment with NumPy to exercise the vectorized path. The same scalar threshold tests run on a standard-library installation. Coverage includes configurable paging, one-way question selection and page utility, empty and malformed responses, usage and query resume, the Hasse graph, scalar and vectorized pruning, pack validation, WAL recovery, and the RISE and reference adapters.
+Run the suite again in a Python environment with NumPy to exercise the vectorized path. The same scalar threshold tests run on a standard-library installation. Coverage includes configurable paging, one-way question selection and page utility, empty and malformed responses, usage and query resume, the Hasse graph, independent retrieval and compaction thresholds, legacy unfiltered retrieval, scalar and vectorized pruning, pack validation, WAL recovery, and the RISE and reference adapters.
 
 These checks use deterministic offline fixtures. To use a real model, supply your own gateway settings and, for RISE, a matching document manifest and index. See the [gateway protocol](README.md#model-gateway-protocol) and [adapter setup](README.md#rise-and-frozen-baselines).
 

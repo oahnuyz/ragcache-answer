@@ -64,7 +64,7 @@ with closing(cache.store):
 
 ## Online query flow
 
-1. Rank all cached questions by decreasing cosine similarity, breaking ties by stable entry ID. The default configuration uses 30 questions per page, up to four pages. Configure `max_pages` or set an explicit candidate limit. Both modes use unfiltered retrieval.
+1. Rank all cached questions by decreasing cosine similarity, breaking ties by stable entry ID. The default configuration uses 30 questions per page, up to four pages. Configure `max_pages` or set an explicit candidate limit. Both modes apply an inclusive cosine floor of 0.30 before truncation. The extra probe counts only if it meets this floor. An empty result explores zero pages. Set `cache.retrieval_similarity_threshold` to `null` to reproduce unfiltered queries. The legacy key `similarity_threshold` remains an alias. Omitted settings use the new defaults. Use fresh run IDs when changing configurations.
 2. Each call receives the query and one page of questions. Short string IDs denote absolute ranks. Only `select_question(question_id)` is available. An empty string advances to a fresh page or routes to RAG at the end. Earlier choices expire. The model never sees stored answers, prior turns or prior reasoning.
 3. A valid rank returns its stored answer verbatim. Page-one hits refresh usage. Deeper hits first admit a new entry with inherited evidence, then credit the selected entry. An empty cache or a terminal refusal routes to RAG. Invalid tool responses trigger retries and can never authorize fallback.
 4. For a one-shot comparison use `CacheConfig(page_size=120, max_pages=1)`. The separate experiment adapter binds the frozen prompts and handles delayed grades. Production rejects unresolved answers.
@@ -75,7 +75,7 @@ An LNG node represents one exact evidence-ID set. A Hasse edge joins a set to a 
 
 | Mechanism | How it works |
 |---|---|
-| Within-node pruning | Form connected components using inclusive cosine threshold `0.35`. Skip isolated entries and split oversized components into balanced chunks. |
+| Within-node pruning | Form connected components using inclusive `cache.compaction_similarity_threshold` (default `0.30`, independent of retrieval). Skip isolated entries and split oversized components into balanced chunks. |
 | Cross-node and cross-chunk pruning | Build components from qualifying cross-partition pairs. For components above 25 questions, split each side into groups of at most 12 and compare only subpairs containing a qualifying edge. |
 | Bounded request packing | Flat and Partitioned pools are separate. A request contains at most 25 questions across its subtasks, with disjoint `lease_nodes` within each pack. Cross-node unions stay in `pending_unions` until `settle()` can apply them safely. Two format failures on an identical packed request downgrade its subtasks to solo requests with the frozen inputs. |
 | Recovery and commit | Incremental union-find tracks equivalence classes. The scheduler writes a journal of state transitions and saves a full snapshot every 1,000 updates. Recovery validates the configuration, replays the journal and reuses compatible accepted receipts before committing deletions and updating the graph. |

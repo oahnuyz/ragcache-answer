@@ -157,13 +157,39 @@ class CacheTests(unittest.TestCase):
         b = self.cache(ScriptedTransport()).query("q", request_id="x")
         self.assertEqual((len(t.requests), a.answer, len(self.store.entries)), (1, b.answer, 32))
 
-    def test_threshold_disabled(self):
+    def test_independent_thresholds_and_legacy_alias(self):
+        self.assertEqual(CacheConfig().retrieval_similarity_threshold, .30)
+        self.assertEqual(CacheConfig().compaction_similarity_threshold, .30)
+        self.assertIsNone(CacheConfig(None, 30, None).retrieval_similarity_threshold)
+        self.assertEqual(CacheConfig(similarity_threshold=.35).retrieval_similarity_threshold, .35)
+        self.assertEqual(CacheConfig(compaction_similarity_threshold=.35).similarity_threshold, .30)
+        for key in ("retrieval_similarity_threshold", "compaction_similarity_threshold"):
+            for value in (True, "0.30", float("nan"), float("inf"), -1.1, 1.1):
+                with self.assertRaises(ValueError):
+                    CacheConfig(**{key: value})
         with self.assertRaises(ValueError):
-            CacheConfig(similarity_threshold=.3)
+            CacheConfig(similarity_threshold=None, retrieval_similarity_threshold=.30)
         with self.assertRaises(ValueError):
             CacheConfig(max_pages=3, max_candidates=120)
         self.store.put(CacheEntry("negative", "negative", ("d0",), "ok"), [-1, 0])
-        self.assertEqual(self.cache(ScriptedTransport([select("1")])).query("q").answer, "ok")
+        self.assertEqual(self.cache(ScriptedTransport([select("1")]),
+                                    similarity_threshold=None).query("q").answer, "ok")
+
+    def test_floor_applies_to_overflow_and_zero_candidates(self):
+        self.seed(1)
+        self.store.put(CacheEntry("other", "other", ("d0",), "ok"), [0.0, 1.0])
+        self.store.bind_embedding([1., 0.], "test-embedding")
+        self.store.db.execute("PRAGMA query_only=ON")
+        for threshold, overflow in ((.30, False), (0., True)):
+            cache = self.cache(ScriptedTransport([no_match()]), max_candidates=1,
+                               retrieval_similarity_threshold=threshold)
+            result = cache.query("q", FakeRAG(), request_id=str(threshold))
+            self.assertIs(result.exhausted_page_cap, overflow)
+        transport = ScriptedTransport()
+        self.store.vectors["q000"] = [-1., 0.]
+        result = self.cache(transport).query("q", FakeRAG())
+        self.assertEqual((result.pages_viewed, result.exhausted_page_cap, transport.chats),
+                         (0, False, []))
 
     def test_id_map_is_not_a_database_lookup(self):
         self.store.put(CacheEntry("000", "q", ("d0",), "first"), [1,0])

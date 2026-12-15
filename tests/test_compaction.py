@@ -94,6 +94,14 @@ class PlanningTests(unittest.TestCase):
         distinct = lambda a, b: a != b
         self.assertEqual(cross_batches(parts, fast.pairs, distinct), cross_batches(parts, slow.pairs, distinct))
 
+    def test_configurable_pruning_is_local(self):
+        vectors = {"a": [1., 0.], "b": [.30, math.sqrt(.91)]}
+        for fast in (True, False):
+            old = VectorSimilarity(vectors, use_numpy=fast, threshold=.35)
+            new = VectorSimilarity(vectors, use_numpy=fast)
+            self.assertEqual(list(new.pairs(["a", "b"])), [("a", "b")])
+            self.assertEqual(list(old.pairs(["a"], ["b"])), [])
+
     def test_strict_packed_shape_and_ownership(self):
         remaps = {1: ({'1': 1, '2': 2, '3': 3}, {'1': [0], '2': [0], '3': [1]}),
                   2: ({'4': 1, '5': 2}, {'4': [0], '5': [1]})}

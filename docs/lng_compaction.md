@@ -4,7 +4,7 @@ LNG v4 compares question texts in a graph of evidence sets. SQLite records the e
 
 ## Comparison planning
 
-- **Within a node.** Build connected components from vector pairs with cosine at least 0.35. A component only defines which pairs are worth comparing. It does not establish semantic equivalence. Isolated entries require no model request. Split a component over 25 entries into balanced chunks, compare inside each, then plan any comparisons across chunks using their surviving local representatives.
+- **Within a node.** Build connected components from vector pairs with cosine at least `compaction_similarity_threshold` (default 0.30, formerly 0.35). A component only defines which pairs are worth comparing. It does not establish semantic equivalence. Isolated entries require no model request. Split a component over 25 entries into balanced chunks, compare inside each, then plan any comparisons across chunks using their surviving local representatives.
 - **Across partitions.** A cross-node edge waits for both node barriers. A cross-chunk merge waits for all its chunk tasks. Filter cross-partition representative pairs at the same cosine threshold and build connected components of the resulting graph. For two partitions this is a bipartite graph. For an oversized component, split each partition into balanced blocks of at most 12. The matrix fallback includes only pairs of blocks that contain a qualifying cross-partition pair.
 - **Vector arithmetic.** `VectorSimilarity` uses stored normalized vectors. With NumPy, it computes float64 tiled dot products and checks scores near the boundary again with `math.fsum`, using a margin of `8 * eps * dimension`. Without NumPy, `math.fsum` implements the inclusive test for every candidate pair.
 

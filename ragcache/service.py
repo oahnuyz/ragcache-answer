@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .agent import CacheAgent
 from .compaction import WORKERS, CompactionResult, compact
+from .compaction_planning import THRESHOLD, cosine_threshold
 from .lng import LNG
 from .models import ModelClient, RetryExhausted
 from .store import CacheStore
@@ -20,19 +21,41 @@ class CacheMiss(RuntimeError):
     """No answer from cache and no RAG backend was supplied."""
 
 
-@dataclass(frozen=True)
+_UNSET = object()
+
+
+@dataclass(frozen=True, init=False)
 class CacheConfig:
     max_candidates: int | None = None
     page_size: int = 30
-    similarity_threshold: float | None = None
+    retrieval_similarity_threshold: float | None = 0.30
     max_pages: int | None = None
+    compaction_similarity_threshold: float = THRESHOLD
 
-    def __post_init__(self):
+    def __init__(self, max_candidates=None, page_size=30, similarity_threshold=_UNSET,
+                 max_pages=None, *, retrieval_similarity_threshold=_UNSET,
+                 compaction_similarity_threshold=THRESHOLD):
+        # Preserve the old third positional argument and explicit unfiltered null.
+        retrieval = retrieval_similarity_threshold
+        if similarity_threshold is not _UNSET:
+            if retrieval is not _UNSET:
+                raise ValueError("Specify only one retrieval threshold")
+            retrieval = similarity_threshold
+        if retrieval is _UNSET:
+            retrieval = 0.30
+        if retrieval is not None:
+            retrieval = cosine_threshold(retrieval)
+        object.__setattr__(self, "retrieval_similarity_threshold", retrieval)
+        object.__setattr__(self, "compaction_similarity_threshold",
+                           cosine_threshold(compaction_similarity_threshold))
+        object.__setattr__(self, "max_candidates", max_candidates)
+        object.__setattr__(self, "page_size", page_size)
+        object.__setattr__(self, "max_pages", max_pages)
         for v in (self.page_size, self.max_candidates, self.max_pages):
             if v is not None and (type(v) is not int or v < 1):
                 raise ValueError("Page width, count and candidate limit must be positive integers")
-        if self.page_size is None or self.similarity_threshold is not None:
-            raise ValueError("Expected a page size and unfiltered cosine retrieval")
+        if self.page_size is None:
+            raise ValueError("Expected a page size")
         pages = self.max_pages or 4
         cap = self.max_candidates or self.page_size * pages
         actual = (cap + self.page_size - 1) // self.page_size
@@ -40,6 +63,11 @@ class CacheConfig:
             raise ValueError("Inconsistent page and candidate limits")
         object.__setattr__(self, "max_pages", actual)
         object.__setattr__(self, "max_candidates", cap)
+
+    @property
+    def similarity_threshold(self):
+        """Legacy name for the online retrieval setting."""
+        return self.retrieval_similarity_threshold
 
 
 class RAGCache:
@@ -139,7 +167,7 @@ class RAGCache:
         if "candidates" not in state:
             with trace.span("cache_vector_search"):
                 hits = self.store.search(state["embedding"][0], limit=self.config.max_candidates + 1,
-                                         threshold=self.config.similarity_threshold)
+                                         threshold=self.config.retrieval_similarity_threshold)
             state["has_more_after_cap"] = len(hits) > self.config.max_candidates
             hits = hits[:self.config.max_candidates]
             state["candidates"] = [asdict(e) for e, _ in hits]
@@ -235,4 +263,5 @@ class RAGCache:
         """Compact a writable store using LNG v4."""
         trace = self._trace("compactions", run_id or uuid4().hex)
         return compact(self.store, self.graph, self.client, expand=expand,
-                       workers=workers, trace=trace, retry_failed=retry_failed)
+                       workers=workers, trace=trace, retry_failed=retry_failed,
+                       compaction_similarity_threshold=self.config.compaction_similarity_threshold)
