@@ -24,15 +24,15 @@ class RetryExhausted(RuntimeError):
 @dataclass(frozen=True)
 class ModelConfig:
     base_url: str = "http://127.0.0.1:18081"
-    chat_model: str = "deepseek-v4-flash"
-    embedding_model: str = "doubao-embedding-vision"
-    chat_path: str = "/v1/chat/completions"
+    chat_model: str = "gpt-6-sol"
+    embedding_model: str = "doubao-embedding-vision-251215"
+    chat_path: str = "/v1/responses"
     embedding_path: str = "/v1/embeddings"
     embedding_format: str = "multimodal"
     expected_chat_response_model: str | None = None
     expected_embedding_response_model: str | None = None
-    dimensions: int | None = None
-    reasoning_effort: str | None = None
+    dimensions: int | None = 2048
+    reasoning_effort: str | None = "xhigh"
     temperature: float = 0.0
     max_tokens: int = 32000
     timeout_seconds: float = 900.0
@@ -58,6 +58,9 @@ class HTTPTransport:
             headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"},
         )
         with self.opener.open(request, timeout=self.timeout) as response:
+            if response.headers.get_content_type() == "text/event-stream":
+                from .responses import read_completed
+                return read_completed(response)
             return json.load(response)
 
 
@@ -86,7 +89,7 @@ class ModelClient:
                     TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     trace.emit("http_error", call_id=call_id, status=exc.code,
-                               body=exc.read().decode("utf-8", errors="replace"))
+                               reason="HTTP request failed")
                 trace.emit("api_decision", call_id=call_id, accepted=False,
                            error=type(exc).__name__ + ": " + str(exc), seconds=time.perf_counter() - start)
                 if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
@@ -105,6 +108,14 @@ class ModelClient:
 
     def chat(self, messages: list[dict], tools: list[dict], validate: Callable[[dict], T],
              *, trace: Trace, stage: str, retries: int | None = None) -> tuple[dict, T]:
+        payload = self.chat_payload(messages, tools, stage)
+        return self._request(self.config.chat_path, payload,
+                             lambda r: self.parse_chat(r, tools, validate), trace, stage, retries=retries)
+
+    def chat_payload(self, messages: list[dict], tools: list[dict], stage: str) -> dict:
+        if self.config.chat_path.rstrip("/").endswith("/responses"):
+            from .responses import payload as build_response
+            return build_response(self.config, messages, tools, stage)
         payload: dict[str, Any] = {
             "model": self.config.chat_model, "messages": messages,
             "temperature": self.config.temperature, "max_tokens": self.config.max_tokens,
@@ -116,10 +127,13 @@ class ModelClient:
             if stage == "cache_llm":
                 payload.update(tool_choice="required", parallel_tool_calls=False)
 
-        return self._request(self.config.chat_path, payload,
-                             lambda r: self.parse_chat(r, tools, validate), trace, stage, retries=retries)
+        return payload
 
     def parse_chat(self, response: dict, tools: list[dict], validate: Callable[[dict], T]) -> tuple[dict, T]:
+        if self.config.chat_path.rstrip("/").endswith("/responses"):
+            from .responses import message as parse_response
+            output = parse_response(self.config, response, tools)
+            return output, validate(output)
         if not isinstance(response, dict):
             raise InvalidOutput("Completion response must be an object")
         choices = response.get("choices")

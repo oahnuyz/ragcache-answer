@@ -617,8 +617,7 @@ class _Run:
         starts = {e['call_id']: e for e in trace.events if e['event'] == 'api_start'}
         decisions = {e['call_id']: e['accepted'] for e in trace.events if e['event'] == 'api_decision'}
         config = self.client.config
-        expected = {'model': config.chat_model, 'messages': messages,
-                    'temperature': config.temperature, 'max_tokens': config.max_tokens}
+        expected = self.client.chat_payload(messages, [], 'compact_llm')
         endpoint = config.base_url.rstrip('/') + config.chat_path
         for event in reversed(trace.events):
             if event['event'] != 'api_response' or decisions.get(event['call_id']) is False:

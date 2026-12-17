@@ -1,145 +1,91 @@
 # RAGCache
 
-RAGCache (`ragcache-answer`) reuses stored answers verbatim for semantically equivalent questions in retrieval-augmented generation (RAG). It limits how much the model reads when related queries compete for a small candidate budget. When reuse is unavailable, the query goes to a RAG backend.
+English · [简体中文](README.zh-CN.md)
 
-- **Online answer reuse.** The model selects a matching question from a fixed vector ranking. The service resolves its answer locally. Reusing an answer can avoid the retrieval and reasoning cost of a full RAG call.
-- **Offline LNG v4 deduplication.** An evidence-set graph, vector pruning and two separate request pools reduce redundant cache entries and bound the number of questions sent to the model per request.
+RAGCache reuses an answer when a cached question asks for the same information. It searches questions one page at a time, calls a retrieval-augmented generation (RAG) backend on a miss, and periodically compacts duplicate entries using their evidence sets. Compaction is an explicit maintenance operation.
 
-## Quick start
+## Offline walkthrough
 
-RAGCache runs on **Python 3.9+** with the standard library. NumPy is optional. If available in the active Python environment, it automatically accelerates LNG v4's vector comparisons. The source checkout can be run directly. Installing the project with `python3 -m pip install .` also exposes the `ragcache` command.
-
-### Run the offline demo
+Run from the checkout root with Python 3.9 or newer. The core uses the standard library. NumPy is optional for vector comparisons. Pick a fresh demo directory.
 
 ```sh
-python3 -m ragcache demo --directory runs/my-first-demo
+python3 -m ragcache demo --directory runs/demo
+python3 -m unittest discover
 ```
 
-The demo uses a small, deterministic Project Atlas fixture. Its JSON output includes a cold query from `rag`, a first-page hit from `cache` that returns `12 March 2025`, and an LNG v4 pass that compresses **5 entries to 2** in one packed request. The output directory contains the SQLite database and traces. Use a fresh directory for each demo. No credentials, external corpus or model calls are needed.
-
-### Connect a model gateway
-
-Copy [the local example](configs/local.example.json) and set its model IDs, gateway URL and embedding format for your provider. The example uses a two-document manifest. Set `RAGCACHE_API_KEY` in the process environment through your credential manager or shell. Keep the local configuration and run directory private.
-
-```sh
-cp configs/local.example.json configs/local.json
-python3 -m ragcache --config configs/local.json put "When did Project Atlas launch?" \
-  --answer "12 March 2025" --evidence atlas_launch --id atlas-launch
-python3 -m ragcache --config configs/local.json query "What was Project Atlas's launch date?" \
-  --request-id atlas-query-01
-python3 -m ragcache --config configs/local.json compact --mode one-hop --workers 30 \
-  --run-id atlas-dedup-01
-python3 -m ragcache --config configs/local.json stats
-```
-
-Paths in the config are relative to the config file. `put` requires document IDs present in the manifest. The Cache can reuse answers with this setup. To answer misses, configure the [RISE adapter](#rise-and-frozen-baselines) or supply a backend through the Python API. `stats` reads local state and needs no gateway credential. Compaction mutates the configured database. Point maintenance runs at an independent writable copy when keeping a frozen input for comparison.
-
-### Use the Python API
-
-```python
-from contextlib import closing
-
-from ragcache import RAGAnswer
-from ragcache.configuration import open_cache
-
-
-class AtlasBackend:
-    def answer(self, question, *, trace):
-        # Replace this fixture with your retriever and answer generator.
-        trace.emit("atlas_fixture", question=question)
-        return RAGAnswer("12 March 2025", ("atlas_launch",), {"total_tokens": 0})
-
-
-cache, configured_backend = open_cache("configs/local.json")
-with closing(cache.store):
-    result = cache.query(
-        "What day did Project Atlas launch?",
-        rag=configured_backend or AtlasBackend(),
-        request_id="atlas-python-01",
-    )
-    print(result.source, result.answer, result.helpful_history_question_ids)
-```
-
-`RAGCache` is the service facade. Pass a `CacheStore`, `DocumentProvider` and `ModelClient` to construct it directly. A custom `RAGBackend.answer(question, *, trace)` returns `RAGAnswer` with a nonempty answer, real supporting document IDs and optional metadata. `put()` validates document IDs through `DocumentProvider.contains()`. On misses with no backend, the service raises `CacheMiss`.
-
-## Online query flow
-
-1. Rank all cached questions by decreasing cosine similarity, breaking ties by stable entry ID. The default configuration uses 30 questions per page, up to four pages. Configure `max_pages` or set an explicit candidate limit. Both modes apply an inclusive cosine floor of 0.30 before truncation. The extra probe counts only if it meets this floor. An empty result explores zero pages. Set `cache.retrieval_similarity_threshold` to `null` to reproduce unfiltered queries. The legacy key `similarity_threshold` remains an alias. Omitted settings use the new defaults. Use fresh run IDs when changing configurations.
-2. Each call receives the query and one page of questions. Short string IDs denote absolute ranks. Only `select_question(question_id)` is available. An empty string advances to a fresh page or routes to RAG at the end. Earlier choices expire. The model never sees stored answers, prior turns or prior reasoning.
-3. A valid rank returns its stored answer verbatim. Page-one hits refresh usage. Deeper hits first admit a new entry with inherited evidence, then credit the selected entry. An empty cache or a terminal refusal routes to RAG. Invalid tool responses trigger retries and can never authorize fallback.
-4. For a one-shot comparison use `CacheConfig(page_size=120, max_pages=1)`. The separate experiment adapter binds the frozen prompts and handles delayed grades. Production rejects unresolved answers.
-
-## Offline LNG v4 compaction
-
-An LNG node represents one exact evidence-ID set. A Hasse edge joins a set to a minimal proper superset among the sets present in the graph. `compact --mode node` compares within nodes. `compact --mode one-hop` also compares across Hasse edges whose endpoints differ by **exactly one document**.
-
-| Mechanism | How it works |
-|---|---|
-| Within-node pruning | Form connected components using inclusive `cache.compaction_similarity_threshold` (default `0.30`, independent of retrieval). Skip isolated entries and split oversized components into balanced chunks. |
-| Cross-node and cross-chunk pruning | Build components from qualifying cross-partition pairs. For components above 25 questions, split each side into groups of at most 12 and compare only subpairs containing a qualifying edge. |
-| Bounded request packing | Flat and Partitioned pools are separate. A request contains at most 25 questions across its subtasks, with disjoint `lease_nodes` within each pack. Cross-node unions stay in `pending_unions` until `settle()` can apply them safely. Two format failures on an identical packed request downgrade its subtasks to solo requests with the frozen inputs. |
-| Recovery and commit | Incremental union-find tracks equivalence classes. The scheduler writes a journal of state transitions and saves a full snapshot every 1,000 updates. Recovery validates the configuration, replays the journal and reuses compatible accepted receipts before committing deletions and updating the graph. |
-| Optional NumPy fast path | `VectorSimilarity` uses tiled float64 matrix products. It recomputes scores in the `8 * eps * dimension` threshold margin with `math.fsum`. Without NumPy it uses the same scalar comparison throughout. |
-
-A compaction run uses **30 workers** and keeps **one entry per confirmed equivalence group**. Similarity only selects comparisons. The P2 compaction prompt asks whether one core answer fully resolves every active request in a group. The model must confirm equivalence before a union is applied. Online question selection uses its own prompt.
-
-### Which entry survives
-
-An admission and a successful answer selection each add a usage event. The usage ledger tracks lifetime count `H_i` and count `R_i` within the most recent **200 use IDs**. Each compaction freezes this ledger. For a group, form the normalized older and recent usage distributions and then mix them as follows.
-
-```text
-p_i = (H_i - R_i) / sum_j(H_j - R_j)
-q_i = R_i / sum_j(R_j)
-D = 0.5 * sum_i(abs(p_i - q_i))
-kappa = 160 - 80 * D
-lambda = n / (n + kappa)
-F_i = (1 - lambda) * p_i + lambda * q_i
-U_i = sum(1 / page for each hit)
-score_i = F_i * (1 + 0.2 * U_i / (H_i - 1 + 2))
-```
-
-Here `n` is the number of use IDs in the frozen recent window. When the window is full and both distributions exist, the recent weight ranges from 55.56% to 71.43%. If only one distribution exists, use it alone. Within 1e-12 of the group maximum prefer entries with hits, then larger mean reciprocal hit page, higher recent count and ascending entry ID. See [LNG v4 design and recovery](docs/lng_compaction.md) for request envelopes and recovery details.
-
-### Page-limit exhaustion
-
-`cache.stats()` and CLI `stats` report two independent windows. `usage_window_events` counts the most recent 200 use IDs for retention. `k_window_queries` counts up to 200 completed online queries in completion order. A query contributes one to the exhaustion numerator when the model reaches the configured page cap, requests fallback, and another eligible candidate exists beyond the cap. The extra candidate is used only for this check. Empty retrieval and natural exhaustion contribute zero. `recent_query_count` is the denominator and `recent_fallback_rate` is the fraction, or `null` for an empty window. Each completed request ID contributes once.
-
-The query window reports mean extra pages L, deep-page fraction D and exhaustion fraction K. These statistics do not trigger compaction. Schema v2 stores a single REAL page utility accumulator per entry. Older snapshots expose missing page history explicitly and must be rebuilt separately. Open frozen stores with `CacheStore(..., read_only=True)` for evaluation. Use `immutable=True` only for a closed, checkpointed snapshot. Read-only queries return their terminal decision and exhaustion flag and leave usage, entries and query statistics untouched. Open older 400-event stores read-only for inspection. Rebuild the event ledger in a separate database when changing window sizes.
+The demo uses fixtures for both models and RAG. It exercises a cold miss, a cache hit and compaction from five entries to two. [Validation notes](VALIDATION.md).
 
 ## Model gateway protocol
 
-| Operation | Request and response |
-|---|---|
-| Chat | The default path is `/v1/chat/completions`. The JSON payload contains `model`, `messages`, `temperature`, `max_tokens` and, for cache lookup, one required tool with parallel calls disabled. The response uses `choices[0].message` and `finish_reason`. Return function calls with an ID, a name and JSON-encoded arguments. |
-| Embedding | The default path is `/v1/embeddings`. The `multimodal` format uses one `{"type":"text","text":"..."}` item in `input`. The `openai` format uses one text string in an array. Return one finite, nonzero vector in `data[0].embedding`. |
-| Model identity and usage | Optional expected response model IDs and embedding dimensions can be set in `models`. Report input, output and total tokens under `usage`. Unknown usage remains distinguishable from zero. |
+Copy [the RISE configuration](configs/rise.example.json) locally as `configs/rise.json`. Set the gateway base URL, corpus ID, manifest, RISE repository and BM25 index. Paths are relative to the config file. Set `RAGCACHE_API_KEY` in the environment. Keep credentials out of files, URLs and Git. Use a private run directory because traces include question and answer text.
 
-The built-in transport expects non-streaming JSON responses and uses bearer authentication. It sends `reasoning_effort` when configured. The experiment adapter uses `responses_payload` for streaming Responses requests with one required tool and xhigh effort. A caller can implement a different transport by exposing `post(path, payload)` and returning the same response object.
+| Component | Default |
+|---|---|
+| Chat | `gpt-6-sol`, `xhigh`, `/v1/responses` |
+| Embedding | `doubao-embedding-vision-251215`, 2048-D, L2, `/v1/embeddings` |
+| Paging | `page_size=30`, `max_pages=4`, cosine ≥ 0.30 |
+| LNG | P2, direct neighbors, cosine ≥ 0.30, 30 workers, `keep=1` |
+
+The gateway must return a completed response with matching model, reasoning effort and token usage. For a compatible Chat Completions endpoint set the model, expected response model, effort and path explicitly. [Local config](configs/local.example.json) provides sample documents for preloading without a live fallback.
 
 ## RISE and frozen baselines
 
-- [The generic RISE config](configs/rise.example.json) connects the native [RISE-BM25 adapter](ragcache/adapters/rise.py). Supply a local RISE checkout, a matching BM25 index and a JSONL manifest of `id` and `path` records. RISE document paths are relative to `corpus/` in the prepared directory. Native RISE runs on Linux with `bwrap` and `rg`, defaults to 100 regular turns and can request one forced final answer. The adapter records source hashes and validates citations against the retrieved workspace.
-- [ReferenceBackend](ragcache/adapters/reference.py) replays frozen fallback results keyed by exact question text and checked against a caller-supplied identity. A compatible record includes `question`, `identity`, `answer`, `evidence`, `score`, `input_tokens`, `output_tokens`, `total_tokens`, `iterations` and `active_seconds`. The CLI's optional `baseline` object takes a `records` JSON file path and an `identity` object. A compatible replay exposes its frozen score and usage in the result metadata. Missing or incompatible records invoke the configured real backend.
-- The manifest, cache database and baseline records should use the same document IDs. The service binds database identity to the corpus and embedding configuration, and the CLI binds it to the document manifest hash.
+Native RISE needs Linux, a compatible RISE-BM25 checkout with its runtime, `bwrap`, `rg`, a prepared index and a matching [JSONL manifest](examples/documents.jsonl). Use actual document IDs and paths under the prepared `corpus/`. RISE has 100 tool rounds and a forced final answer if exhausted. With an empty database, run the following sequence.
 
-## Trace audit and recovery
+```sh
+python3 -m ragcache --config configs/rise.json query "When did Project Atlas launch?" --request-id q1
+python3 -m ragcache --config configs/rise.json query "What was the launch date of Project Atlas?" --request-id q2
+python3 -m ragcache --config configs/rise.json stats
+python3 -m ragcache --config configs/rise.json compact --mode one-hop --workers 30 --run-id merge1
+python3 -m ragcache --config configs/rise.json stats
+```
 
-Set `run_directory` to persist traces. Each request ID maps to a hashed subdirectory. Query traces under `queries/` include the frozen ranking, tool history, model request, response and validation events, query and agent state, and usage totals. To recover a query, supply the same `--request-id`, question, configuration, database, trace directory and code version. A completed query can return its saved result. Admission and useful-answer credits have idempotent identifiers.
+Replace Atlas with a topic covered by your index. To preload a verified answer using the example manifest, run
 
-Resume a compaction with the same `--run-id`, database copy, trace directory and configuration. The scheduler validates the snapshot before resuming. If a bounded task retry window is exhausted, `compact --retry-failed` explicitly grants a new window for failed tasks. Cache lookups retry a rejected model turn in place up to three times. Exhausted retries raise a technical failure and preserve the query checkpoint. A running compaction should have exclusive ownership of its writable database copy.
+```sh
+python3 -m ragcache --config configs/local.example.json put "When did Project Atlas launch?" \
+  --answer "12 March 2025" --evidence atlas_launch --id atlas-launch
+```
 
-The public trace summary records all actual requests, including retries, and exposes accepted and discarded usage by stage. External baseline usage appears separately. The trace can contain private questions, stored answers and model responses. Treat it as run data.
+Reuse an ID only to resume the same operation with unchanged settings. Compaction deletes entries. Use a writable copy with exclusive access. A new request needs a fresh ID. Optional `baseline.records` and `baseline.identity` enable [reference replay](ragcache/adapters/reference.py) for matching queries.
 
-## Source layout
+## Query and maintenance rules
 
-| Module | Responsibility |
+1. Embed the question and rank by cosine. A hidden extra candidate detects truncation. Each request shows only the current page of questions with query-local ranks. The model calls `select_question` once. An empty ID advances or triggers RAG on the final page. Invalid output is retried.
+2. Return the stored answer verbatim. A first-page hit refreshes the selected entry. A deeper hit also inserts the new wording with inherited evidence. A normal miss stores the RAG answer and its evidence.
+3. LNG compares candidates within a shared evidence node and across direct graph neighbors. Cosine prunes comparisons. The model confirms equivalence before deletion. [Planning and recovery](docs/lng_compaction.md).
+
+### Which entry survives
+
+Each admission starts the historical count H at one. Every later hit on page j adds one to H and 1/j to U. R counts occurrences in the last 200 usage events, including admissions. Normalize H−R and R within the group to obtain p and q. If only one distribution has mass, use it alone as F. Otherwise use the following rule, with n the current usage-window length.
+
+```text
+TV = sum(abs(p - q)) / 2
+w  = n / (n + 160 - 80 * TV)
+F  = (1 - w) * p + w * q
+S  = F * (1 + 0.2 * U / ((H - 1) + 2))
+```
+
+Keep one entry. Among scores within 1e−12 of the maximum, prefer a prior hit, larger mean reciprocal hit page, more recent events, then the lexicographically smallest stable ID.
+
+## Metrics and evaluation
+
+- `metrics.end_to_end_tokens` — accepted request tokens, including embeddings and any reported fallback usage. Unknown totals return `null`.
+- `metrics.end_to_end_seconds` — elapsed runtime for a query or compaction, including retries. A replay measures local lookup time. Concurrent durations are never added together.
+- `stats.mean_pages` — mean pages read across the last 200 completed queries, including zero-page misses. This window is independent of usage events.
+
+The [judge prompt](prompts/judge.txt) is separate from serving. Replace the three input placeholders literally. Separate gold answers with ` | `. The expected JSON contains an integer score from 0 to 4 and a reason.
+
+## Module guide
+
+| [`ragcache/`](ragcache/) | Role |
 |---|---|
-| [`ragcache/service.py`](ragcache/service.py), [`ragcache/agent.py`](ragcache/agent.py), [`ragcache/prompts.py`](ragcache/prompts.py) | Public API, query flow, question selection, versioned model prompts |
-| [`ragcache/compaction.py`](ragcache/compaction.py), [`ragcache/compaction_planning.py`](ragcache/compaction_planning.py) | LNG v4 scheduler, journal, vector pruning and packed request validation |
-| [`ragcache/lng.py`](ragcache/lng.py), [`ragcache/store.py`](ragcache/store.py) | Evidence-set graph and transactional SQLite storage |
-| [`ragcache/scoring.py`](ragcache/scoring.py), [`ragcache/usage.py`](ragcache/usage.py) | Retention score and recent-use ledger |
-| [`ragcache/models.py`](ragcache/models.py), [`ragcache/trace.py`](ragcache/trace.py) | Gateway transport, request validation and trace accounting |
-| [`ragcache/adapters/`](ragcache/adapters/), [`ragcache/types.py`](ragcache/types.py) | RAG integration protocols, native RISE and reference replay |
-| [`ragcache/cli.py`](ragcache/cli.py), [`ragcache/configuration.py`](ragcache/configuration.py), [`ragcache/demo.py`](ragcache/demo.py) | CLI, configuration and offline demo |
-
-Run the offline suite with `python3 -m unittest discover`. See [validation](VALIDATION.md) for the release checks.
+| `__init__.py`, `types.py` | Public API, entries, documents, answers and query results. |
+| `__main__.py`, `cli.py`, `configuration.py` | CLI entry, commands, config validation and component wiring. |
+| `documents.py`, `store.py` | Read documents, bind corpus and embedding identity, store entries in SQLite and rank candidates. |
+| `service.py`, `agent.py` | Coordinate fallback and admission, validate page-local tool selections. |
+| `models.py`, `responses.py`, `prompts.py` | Embedding and model requests, Responses streaming, prompt templates. |
+| `adapters/__init__.py`, `adapters/rise.py`, `adapters/reference.py` | Backend adapters, live RISE tool loop and optional verified answer replay. |
+| `usage.py`, `scoring.py` | Account for admissions and hits, freeze counters and rank representatives. |
+| `lng.py`, `compaction_planning.py`, `compaction.py` | Evidence graph, vector pruning and packing, parallel judgments and transactional deletion. |
+| `trace.py`, `demo.py` | Metrics, checkpoints and a self-contained offline walkthrough. |

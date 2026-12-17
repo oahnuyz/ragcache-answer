@@ -2,6 +2,10 @@
 /*
 !/.gitignore
 !/README.md
+!/README.zh-CN.md
+!/prompts/
+/prompts/*
+!/prompts/judge.txt
 !/VALIDATION.md
 !/pyproject.toml
 !/ragcache/

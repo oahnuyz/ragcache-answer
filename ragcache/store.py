@@ -179,16 +179,16 @@ class CacheStore:
 
     def fallback_stats(self) -> dict:
         """Read the most recent completed queries; keep old receipts for replay idempotence."""
-        count, rate, extra, deep = 0, None, None, None
+        count, rate, extra, deep, pages = 0, None, None, None, None
         if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                            "AND name='query_completion_receipts'").fetchone():
             page = "NULL" if self.legacy_pages_missing else "pages_viewed"
-            count, rate, extra, deep = self.db.execute(
-                "SELECT COUNT(*), AVG(exhausted_page_cap), AVG(max(p-1,0)), AVG(p>=2) FROM "
+            count, rate, extra, deep, pages = self.db.execute(
+                "SELECT COUNT(*), AVG(exhausted_page_cap), AVG(max(p-1,0)), AVG(p>=2), AVG(p) FROM "
                 f"(SELECT exhausted_page_cap, {page} AS p FROM query_completion_receipts ORDER BY seq DESC LIMIT ?)",
                 (K_WINDOW_QUERIES,)).fetchone()
         return {"k_window_queries": K_WINDOW_QUERIES, "recent_query_count": count, "recent_fallback_rate": rate,
-                "L": extra, "D": deep, "K": rate, "legacy_pages_missing": self.legacy_pages_missing}
+                "mean_pages": pages, "L": extra, "D": deep, "K": rate, "legacy_pages_missing": self.legacy_pages_missing}
 
     @property
     def corpus_id(self) -> str:

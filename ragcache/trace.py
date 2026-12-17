@@ -96,6 +96,7 @@ class Trace:
         decision_events = {e["call_id"]: e for e in events if e["event"] == "api_decision"}
         decisions = {k: e["accepted"] for k, e in decision_events.items()}
         stages: dict[str, dict] = {}
+        accepted_unknown = False
         for call_id, event in starts.items():
             stage = stages.setdefault(event["stage"], {
                 "requests": 0, "accepted_requests": 0, "known_input_tokens": 0,
@@ -123,6 +124,7 @@ class Trace:
                 if value is not None:
                     stage["known_" + field + "_tokens"] += value
             if decisions.get(call_id) is True:
+                accepted_unknown |= total is None
                 stage["accepted_requests"] += 1
                 stage["accepted_known_total_tokens"] += total or 0
             elif decisions.get(call_id) is False:
@@ -147,6 +149,11 @@ class Trace:
             "external_total_tokens_unknown_stages": external_unknown,
             "accounting": "all_actual_requests_including_retries_v1",
         }
+        # Count a successful model turn once. Keep retry costs in the raw trace.
+        unknown = external_unknown or accepted_unknown
+        summary["end_to_end_tokens"] = (None if unknown else external_total + sum(
+            s["accepted_known_total_tokens"] for s in stages.values()))
+        summary["end_to_end_seconds"] = durations.get("query_wall", durations.get("compact_wall"))
         if any(e["event"] == "query_start" for e in events):
             cache_stages = {name: value for name, value in stages.items()
                             if name in ("query_embedding", "cache_llm", "put_embedding")}

@@ -45,7 +45,8 @@ class ScriptedTransport:
         return response
 
     def client(self):
-        return ModelClient(ModelConfig(retry_delay_seconds=0), self)
+        return ModelClient(ModelConfig(retry_delay_seconds=0, chat_path="/v1/chat/completions",
+                                      reasoning_effort=None, dimensions=None), self)
 
     @property
     def chats(self):

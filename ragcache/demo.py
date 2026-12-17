@@ -66,7 +66,9 @@ def run_demo(directory: str | Path, *, live: bool = False, api_key: str = "",
     directory = Path(directory)
     if (directory / "cache.sqlite3").exists():
         raise ValueError("Use a new demo directory; query/compact commands support individual run recovery")
-    config = ModelConfig(base_url=base_url)
+    config = (ModelConfig(base_url=base_url) if live else
+              ModelConfig(base_url=base_url, dimensions=None, chat_path="/v1/chat/completions",
+                          reasoning_effort=None))
     transport = HTTPTransport(base_url, api_key) if live else DemoTransport()
     client = ModelClient(config, transport)
     identity = {"model": config.embedding_model if live else "demo-embedding", "format": config.embedding_format}

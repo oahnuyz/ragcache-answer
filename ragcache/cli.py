@@ -51,7 +51,11 @@ def main() -> None:
             elif args.command == "compact":
                 result = asdict(cache.compact(expand=args.mode == "one-hop", workers=args.workers, run_id=args.run_id, retry_failed=args.retry_failed))
             else:
-                result = cache.stats()
+                stats = cache.stats()
+                result = {name: stats[name] for name in ("entries", "recent_query_count", "mean_pages")}
+            if args.command in ("query", "compact"):
+                metrics = result["metrics"]
+                result["metrics"] = {key: metrics[key] for key in ("end_to_end_tokens", "end_to_end_seconds")}
         finally:
             cache.store.close()
     print(json.dumps(result, ensure_ascii=False, indent=2))

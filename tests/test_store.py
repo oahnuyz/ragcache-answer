@@ -29,7 +29,7 @@ class StoreWindowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different outcome"):
                 store.record_query_completion("0", False, 2)
             self.assertEqual(store.fallback_stats(), {"k_window_queries": 200, "recent_query_count": 200,
-                                                     "recent_fallback_rate": .5, "L": 1, "D": 1, "K": .5,
+                                                     "recent_fallback_rate": .5, "mean_pages": 2, "L": 1, "D": 1, "K": .5,
                                                      "legacy_pages_missing": False})
             store.db.execute("PRAGMA query_only=ON")
             self.assertFalse(store.record_query_completion("evaluation", True, 1))
