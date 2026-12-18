@@ -55,6 +55,14 @@ Reuse an ID only to resume the same operation with unchanged settings. Compactio
 2. Return the stored answer verbatim. A first-page hit refreshes the selected entry. A deeper hit also inserts the new wording with inherited evidence. A normal miss stores the RAG answer and its evidence.
 3. LNG compares candidates within a shared evidence node and across direct graph neighbors. Cosine prunes comparisons. The model confirms equivalence before deletion. [Planning and recovery](docs/lng_compaction.md).
 
+### Cache writes and recovery (V2)
+
+- **Insert.** SQLite commits the entry, vector, initial usage count and admission receipt together. LNG uses a document index to find candidate subsets and supersets, then checks exact containment.
+- **Hit.** One transaction records the request ID, count increment and reciprocal hit page. After commit, an in-memory queue and frequency table track the last 200 entry uses. A repeated request with the same receipt counts once.
+- **Recover.** The store checkpoints the window every 1,000 journal records and on clean close. Reopening replays the tail, including deletions. A missing or corrupt checkpoint triggers replay from the start. Deleting an entry clears its window slots without restoring older uses.
+
+Use one writer per database and close the store when done. New databases use SQLite schema 3. Older caches are available for inspection with `read_only=True`. To resume writes, build a fresh database from the original ordered events and their hit pages. Keep the old file intact.
+
 ### Which entry survives
 
 Each admission starts the historical count H at one. Every later hit on page j adds one to H and 1/j to U. R counts occurrences in the last 200 usage events, including admissions. Normalize H−R and R within the group to obtain p and q. If only one distribution has mass, use it alone as F. Otherwise use the following rule, with n the current usage-window length.
@@ -86,6 +94,6 @@ The [judge prompt](prompts/judge.txt) is separate from serving. Replace the thre
 | `service.py`, `agent.py` | Coordinate fallback and admission, validate page-local tool selections. |
 | `models.py`, `responses.py`, `prompts.py` | Embedding and model requests, Responses streaming, prompt templates. |
 | `adapters/__init__.py`, `adapters/rise.py`, `adapters/reference.py` | Backend adapters, live RISE tool loop and optional verified answer replay. |
-| `usage.py`, `scoring.py` | Account for admissions and hits, freeze counters and rank representatives. |
+| `usage.py`, `scoring.py` | Journal admissions, hits and purges, restore the recent window and rank representatives. |
 | `lng.py`, `compaction_planning.py`, `compaction.py` | Evidence graph, vector pruning and packing, parallel judgments and transactional deletion. |
 | `trace.py`, `demo.py` | Metrics, checkpoints and a self-contained offline walkthrough. |

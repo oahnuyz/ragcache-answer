@@ -27,7 +27,6 @@ class LNG:
         self.by_evidence: dict[frozenset[str], str] = {}
         self.question_node: dict[str, str] = {}
         self.by_document: dict[str, set[str]] = defaultdict(set)
-        self.by_size: dict[int, set[str]] = defaultdict(set)
 
     def add(self, question_id: str, evidence: Iterable[str]) -> str:
         evidence = frozenset(evidence)
@@ -45,19 +44,16 @@ class LNG:
         node_id = hashlib.sha256(encoded).hexdigest()
         # A nonempty subset shares a document; supersets must contain every one.
         postings = [self.by_document.get(doc, set()) for doc in evidence]
-        smaller = set().union(*(v for k, v in self.by_size.items() if k < len(evidence)))
-        larger = set().union(*(v for k, v in self.by_size.items() if k > len(evidence)))
-        subsets = set().union(*postings) & smaller
-        supersets = set.intersection(*(set(p) for p in postings)) & larger
-        subsets = {i for i in subsets if self.nodes[i].evidence < evidence}
-        supersets = {i for i in supersets if evidence < self.nodes[i].evidence}
+        subsets = ({i for i in set().union(*postings) if self.nodes[i].evidence < evidence}
+                   if len(evidence) > 1 else set())
+        # Every superset occurs in the shortest posting. Verify containment exactly.
+        supersets = {i for i in min(postings, key=len) if evidence < self.nodes[i].evidence}
         parents = self._extremal(subsets, maximal=True)
         children = self._extremal(supersets, maximal=False)
 
         self.nodes[node_id] = EvidenceNode(node_id, evidence, {question_id}, parents, children)
         self.by_evidence[evidence] = node_id
         self.question_node[question_id] = node_id
-        self.by_size[len(evidence)].add(node_id)
         for doc in evidence:
             self.by_document[doc].add(node_id)
         for parent in parents:
@@ -92,9 +88,6 @@ class LNG:
             self.nodes[child].parents.remove(node_id)
         del self.nodes[node_id]
         del self.by_evidence[node.evidence]
-        self.by_size[len(node.evidence)].remove(node_id)
-        if not self.by_size[len(node.evidence)]:
-            del self.by_size[len(node.evidence)]
         for doc in node.evidence:
             self.by_document[doc].remove(node_id)
             if not self.by_document[doc]:

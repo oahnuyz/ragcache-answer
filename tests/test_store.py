@@ -94,3 +94,41 @@ class StoreWindowTests(unittest.TestCase):
         with self.open(read_only=True) as store:
             self.assertTrue(store.fallback_stats()["legacy_pages_missing"])
         self.assertEqual(data, self.path.read_bytes())
+
+    def test_schema_two_with_disk_fifo_is_inspection_only(self):
+        with self.open() as store:
+            store.put(CacheEntry("a", "question", ("doc",)), [1])
+            store.usage.record_helpful("hit", ["a"], 2)
+            expected = store.usage.snapshot(store.entries)
+        db = sqlite3.connect(self.path)
+        db.executescript("""
+            UPDATE metadata SET value='2' WHERE key='schema_version';
+            DROP TABLE usage_checkpoint;
+            DROP TABLE usage_events;
+            ALTER TABLE usage_counts ADD COLUMN recent INTEGER NOT NULL DEFAULT 2;
+            CREATE TABLE usage_fifo (seq INTEGER PRIMARY KEY, id TEXT NOT NULL);
+            INSERT INTO usage_fifo VALUES (1,'a'),(2,'a');
+            INSERT INTO usage_meta VALUES ('revision','2');
+        """)
+        db.close()
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Legacy store"):
+            with self.open():
+                self.fail("Opened old disk FIFO for writing")
+        with self.open(read_only=True, immutable=True) as reader:
+            self.assertFalse(reader.legacy_pages_missing)
+            self.assertEqual(reader.usage.snapshot(reader.entries), expected)
+        self.assertEqual(original, self.path.read_bytes())
+
+    def test_nested_metadata_and_vectors_round_trip(self):
+        from dataclasses import asdict
+        import json
+        from ragcache.types import Document
+        entry = CacheEntry("a", "问题", ("doc",), metadata={"evidence": [Document("doc", "文档")]})
+        with self.open() as store:
+            store.put(entry, [0.25, -0.5])
+            raw, = store.db.execute("SELECT record FROM entries").fetchone()
+            self.assertEqual(raw, json.dumps(asdict(entry), ensure_ascii=False))
+        with self.open(read_only=True) as reader:
+            self.assertEqual(reader.entries["a"].metadata, asdict(entry)["metadata"])
+            self.assertEqual(reader.vectors["a"], (0.25, -0.5))

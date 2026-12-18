@@ -1,7 +1,7 @@
 """SQLite is the source of truth; vectors and the LNG are rebuildable views."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import fields, is_dataclass
 import heapq
 import json
 import math
@@ -16,6 +16,14 @@ from .usage import UsageLedger
 
 
 K_WINDOW_QUERIES = 200
+SCHEMA_VERSION = 3
+
+
+def _record_fields(obj):
+    # Serialize declared fields without a deep copy of the answer and metadata.
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {field.name: getattr(obj, field.name) for field in fields(obj)}
+    raise TypeError(f"Cannot serialize {type(obj).__name__}")
 
 
 def _read_connection(path: Path, *, immutable: bool):
@@ -60,6 +68,7 @@ class CacheStore:
         if read_only and str(path) == ":memory:":
             raise ValueError("A read-only cache requires an existing database file")
         self.read_only = read_only
+        self._closed = False
         file = Path(path)
         if read_only:
             sealed = not file.stat().st_mode & 0o222 and not Path(str(file) + "-wal").exists()
@@ -74,8 +83,9 @@ class CacheStore:
                     try:
                         self._require_current_window(_stored_window(probe))
                         if probe.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
-                            if probe.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone() != ("2",):
-                                raise ValueError("Legacy store lacks hit pages; rebuild a separate copy")
+                            stored = probe.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
+                            if stored != (str(SCHEMA_VERSION),):
+                                raise ValueError("Legacy store is inspection-only; rebuild a separate cache")
                     finally:
                         probe.close()
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -114,9 +124,13 @@ class CacheStore:
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('usage_window_size', ?)",
                                 (json.dumps(WINDOW_SIZE),))
-        self.legacy_pages_missing = self.read_only and self._metadata("schema_version") != 2
+                self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('schema_version', ?)",
+                                (json.dumps(SCHEMA_VERSION),))
+        schema = self._metadata("schema_version")
+        self.legacy_pages_missing = self.read_only and schema in (None, 1)
+        if schema != SCHEMA_VERSION and not (self.read_only and schema in (None, 1, 2)):
+            raise ValueError("Unsupported cache schema")
         if not self.legacy_pages_missing:
-            self._bind("schema_version", 2)
             self._bind("scoring_version", "page-utility-v1")
         self._bind("embedding_identity", embedding_identity)
         self._bind("corpus_id", corpus_id)
@@ -130,7 +144,14 @@ class CacheStore:
             self.vectors[entry_id] = struct.unpack("<" + "f" * (len(packed) // 4), packed)
 
     def close(self) -> None:
-        self.db.close()
+        if self._closed:
+            return
+        try:
+            if not self.query_only:
+                self.usage.checkpoint()
+        finally:
+            self.db.close()
+            self._closed = True
 
     def _metadata(self, key: str):
         row = self.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
@@ -214,13 +235,14 @@ class CacheStore:
         if self.vectors and len(vector) != len(next(iter(self.vectors.values()))):
             raise ValueError("Vector dimension differs from stored entries")
         packed = struct.pack("<" + "f" * len(vector), *vector)
+        record = json.dumps(entry, default=_record_fields, ensure_ascii=False)
         with self.db:
-            self.db.execute("INSERT INTO entries VALUES (?,?,?)",
-                            (entry.id, json.dumps(asdict(entry), ensure_ascii=False), packed))
-            self.usage._append("admission:" + entry.id, [entry.id], "admission", {"entry_id": entry.id})
+            self.db.execute("INSERT INTO entries VALUES (?,?,?)", (entry.id, record, packed))
+            change = self.usage._append("admission:" + entry.id, [entry.id], "admission", {"entry_id": entry.id})
             self._bump_revision()
         self.entries[entry.id] = entry
         self.vectors[entry.id] = struct.unpack("<" + "f" * len(vector), packed)
+        self.usage._publish(change)
         return True
 
     def compaction_revision(self, run_id: str) -> int | None:
@@ -238,11 +260,12 @@ class CacheStore:
             if expected_usage_revision is not None and self.usage.revision != expected_usage_revision:
                 raise RuntimeError("Usage changed during compaction; discard this compaction result")
             self.db.executemany("DELETE FROM entries WHERE id=?", ((i,) for i in ids))
-            self.usage._purge(ids)
+            change = self.usage._purge(ids)
             if ids:
                 self._bump_revision()
             if compaction_id is not None:
                 self.db.execute("INSERT INTO compaction_commits VALUES (?,?)", (compaction_id, self.revision))
+        self.usage._publish(change)
         for entry_id in ids:
             self.entries.pop(entry_id)
             self.vectors.pop(entry_id)

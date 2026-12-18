@@ -1,4 +1,7 @@
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -41,7 +44,8 @@ class UsageTests(unittest.TestCase):
         self.store.delete_many(['a'])
         s=self.snapshot();self.assertEqual(s['n'],0)
         self.assertEqual(s['counts']['b'],{'historical':1,'recent':0,'page_utility_sum':0})
-        self.assertEqual(self.store.db.execute('SELECT historical,recent FROM usage_counts WHERE id="a"').fetchone(),(411,0))
+        self.assertEqual(self.store.db.execute('SELECT historical FROM usage_counts WHERE id=?', ('a',)).fetchone(), (411,))
+        self.assertEqual(self.store.usage._window.recent['a'], 0)
         with self.assertRaises(ValueError):self.store.usage.record_helpful('deleted',['a'], 1)
 
     def test_restart_preserves_counts_fifo_and_receipts(self):
@@ -60,9 +64,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(self.snapshot()['n'],0)
 
     def test_legacy_requires_audited_init_and_no_invented_counts(self):
-        self.add('a');self.add('b')
-        with self.store.db:
-            for name in ('usage_events','usage_fifo','usage_counts'):self.store.db.execute('DELETE FROM '+name)
+        self.insert_untracked('a', 'b')
         with self.assertRaisesRegex(ValueError,'initialization'):self.snapshot()
         events=[{'event_id':'admission:'+i,'source':'admission','ids':[i]} for i in ('b','a')]
         events.append({'event_id':'old-q','source':'backfill_helpful','ids':['a'],
@@ -73,9 +75,7 @@ class UsageTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.usage.initialize(events,provenance={'other':'log'})
 
     def test_invalid_backfill_rolls_back_entire_import(self):
-        self.add('a')
-        with self.store.db:
-            for name in ('usage_events','usage_fifo','usage_counts'):self.store.db.execute('DELETE FROM '+name)
+        self.insert_untracked('a')
         events=[{'event_id':'admission:a','source':'admission','ids':['a']},
                 {'event_id':'q','source':'backfill_helpful','ids':['a'],'route':'rag','success':True,
                  'read_ids':['a'],'attribution_reference':'audit'}]
@@ -90,3 +90,102 @@ class UsageTests(unittest.TestCase):
         self.store.delete_many(['a'],expected_usage_revision=revision,compaction_id='x')
         self.assertIsNotNone(self.store.compaction_revision('x'))
         self.assertEqual(self.snapshot()['fifo'],['b'])
+
+    def insert_untracked(self, *ids):
+        """Simulate imported entries without manufacturing usage receipts."""
+        import json
+        with self.store.db:
+            for i in ids:
+                record = json.dumps(dict(id=i, question=i, evidence=["d"]))
+                self.store.db.execute("INSERT INTO entries VALUES (?,?,?)", (i, record, bytes(4)))
+        self.reopen()
+
+    def reopen(self):
+        self.store.close()
+        self.store = CacheStore(self.path, embedding_identity={}, corpus_id="test")
+
+    def test_periodic_checkpoint_and_bad_checksum_rebuild_with_purge(self):
+        self.add("a")
+        self.add("b")
+        for j in range(998):
+            self.store.usage.record_helpful(str(j), ["a", "b"], 2)
+        self.assertEqual(self.store.usage._saved, 1000)
+        self.store.delete_many(["a"])
+        self.store.usage.record_helpful("next", ["b"], 4)
+        expected = self.snapshot()
+        self.assertEqual(expected["fifo"], ["b"] * 101)
+        self.assertEqual(expected["counts"]["b"]["page_utility_sum"], 499.25)
+        self.store.close()
+        db = sqlite3.connect(self.path)
+        with db:
+            db.execute("UPDATE usage_checkpoint SET data=x'00'")
+        db.close()
+        self.reopen()
+        self.assertEqual(self.snapshot(), expected)
+        self.assertEqual(self.store.usage._saved, 0)
+        self.reopen()
+        self.assertEqual(self.store.usage._saved, 1002)
+        self.assertEqual(self.snapshot(), expected)
+
+    def test_crash_after_commit_before_window_publication(self):
+        self.add("a")
+        self.add("b")
+        self.store.close()
+        program = """
+import os, sys
+from ragcache.store import CacheStore
+s = CacheStore(sys.argv[1], embedding_identity={}, corpus_id="test")
+s.delete_many(["b"])
+s.usage._publish = lambda change: os._exit(37)
+s.usage.record_helpful("q", ["a"], 4)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", program, str(self.path)],
+                                cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(result.returncode, 37)
+        self.reopen()
+        self.assertEqual(self.snapshot()["fifo"], ["a", "a"])
+        self.assertEqual(self.snapshot()["counts"], {"a": {"historical": 2, "recent": 2, "page_utility_sum": .25}})
+        self.assertFalse(self.store.usage.record_helpful("q", ["a"], 4))
+        with self.assertRaises(ValueError):
+            self.add("b")
+        self.assertNotIn("b", self.store.entries)
+
+    def test_failed_purge_and_helpful_do_not_leak_into_window(self):
+        self.add("a")
+        self.store.delete_many([], compaction_id="used")
+        before = self.snapshot()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.delete_many(["a"], compaction_id="used")
+        self.store.db.execute("""CREATE TRIGGER abort_use BEFORE INSERT ON usage_events
+                              BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.usage.record_helpful("q", ["a"], 2)
+        self.assertEqual(self.snapshot(), before)
+        self.reopen()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("a", self.store.entries)
+
+    def test_stale_connection_cannot_overwrite_checkpoint_or_publish(self):
+        self.add("a")
+        other = CacheStore(self.path, embedding_identity={}, corpus_id="test")
+        try:
+            other.usage.record_helpful("q", ["a"], 3)
+        finally:
+            other.close()
+        with self.assertRaisesRegex(RuntimeError, "reopen"):
+            self.add("b")
+        with self.assertRaisesRegex(RuntimeError, "reopen"):
+            self.snapshot()
+        self.reopen()
+        self.assertEqual(self.store.usage._saved, 2)
+        self.assertEqual(self.snapshot()["fifo"], ["a", "a"])
+        self.assertNotIn("b", self.store.entries)
+
+    def test_checkpoint_failure_does_not_roll_back_committed_admission(self):
+        with patch("ragcache.usage._CHECKPOINT_INTERVAL", 1), \
+                patch.object(self.store.usage, "checkpoint", side_effect=sqlite3.OperationalError("busy")), \
+                self.assertLogs("ragcache.usage", level="WARNING"):
+            self.assertTrue(self.add("a"))
+        self.assertEqual(self.snapshot()["fifo"], ["a"])
+        self.reopen()
+        self.assertEqual(self.snapshot()["fifo"], ["a"])

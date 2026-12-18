@@ -32,7 +32,7 @@ class LNGTests(unittest.TestCase):
                 graph.remove(question)
                 self.assert_hasse(graph)
             self.assertFalse(graph.by_document)
-            self.assertFalse(graph.by_size)
+            self.assertFalse(graph.by_evidence)
 
     def test_same_evidence_uses_one_node(self):
         graph = LNG()

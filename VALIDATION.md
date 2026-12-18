@@ -14,3 +14,5 @@ Run the suite again in a Python environment with NumPy to exercise the vectorize
 These checks use deterministic offline fixtures. To use a real model, supply your own gateway settings and, for RISE, a matching document manifest and index. See the [gateway protocol](README.md#model-gateway-protocol) and [adapter setup](README.md#rise-and-frozen-baselines).
 
 The offline fixtures cover query-local short IDs across pages, hidden overflow candidates, read-only evaluation, legacy store protection, and the separate 200-use-event and 200-completed-query windows.
+
+The V2 storage tests also interrupt a child process between commit and publication of the in-memory window. They check replay across a purge, checkpoint checksum failure, deduplication of retried hits, transaction rollback, stale writers, and read-only access to previous database layouts.
