@@ -1,11 +1,10 @@
-"""Construct the cache and optional RISE backend from an experiment configuration."""
+"""Construct the cache and optional live RISE backend from a JSON configuration."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 
-from .adapters.reference import ReferenceBackend
 from .adapters.rise import RISEBackend, RISEConfig
 from .documents import FileDocumentProvider
 from .models import HTTPTransport, ModelClient, ModelConfig
@@ -16,6 +15,9 @@ from .store import CacheStore
 def open_cache(config_path: str, *, require_key: bool = True, read_only: bool = False):
     path = Path(config_path).resolve()
     settings = json.loads(path.read_text(encoding="utf-8"))
+    # Never silently switch an older configuration to live model requests.
+    if "baseline" in settings:
+        raise ValueError('Remove the unsupported "baseline" option. Configure "rise" for live fallback.')
 
     def resolve(value: str) -> str:
         return str((path.parent / value).resolve())
@@ -39,15 +41,4 @@ def open_cache(config_path: str, *, require_key: bool = True, read_only: bool = 
         rise["repository"] = resolve(rise["repository"])
         rise["index_directory"] = resolve(rise["index_directory"])
         rag = RISEBackend(client, RISEConfig(**rise), documents)
-    if settings.get("baseline"):
-        baseline = settings["baseline"]
-        availability_error = None
-        try:
-            records = json.loads(Path(resolve(baseline["records"])).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            records, availability_error = {}, "baseline file missing"
-        except (json.JSONDecodeError, UnicodeError):
-            records, availability_error = {}, "incompatible baseline file: invalid JSON"
-        rag = ReferenceBackend(records, identity=baseline["identity"], fallback=rag, documents=documents,
-                               availability_error=availability_error)
     return cache, rag

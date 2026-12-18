@@ -24,7 +24,7 @@ class CacheMetricsTests(unittest.TestCase):
         self.assertEqual(own['incomplete_timing_segments'], 1)
         self.assertIsNone(own['total_seconds'])
 
-    def test_backend_time_and_replayed_tokens_are_excluded_from_cache(self):
+    def test_backend_time_and_reported_tokens_are_excluded_from_cache(self):
         clock = [0.0]
 
         class Backend:

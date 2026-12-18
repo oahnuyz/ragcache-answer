@@ -28,7 +28,11 @@ Copy [the RISE configuration](configs/rise.example.json) locally as `configs/ris
 
 The gateway must return a completed response with matching model, reasoning effort and token usage. For a compatible Chat Completions endpoint set the model, expected response model, effort and path explicitly. [Local config](configs/local.example.json) provides sample documents for preloading without a live fallback.
 
-## RISE and frozen baselines
+## Live RISE fallback
+
+With `rise` configured, a new query calls RISE only when the cache has no eligible candidates or the model finishes the last page without selecting an answer. A cache hit returns the stored answer directly. Without `rise`, a miss raises `CacheMiss`. Invalid model responses follow the retry policy.
+
+If you are upgrading, remove the old `baseline` section from your configuration. The CLI rejects it before opening the cache to prevent unexpected live requests.
 
 Native RISE needs Linux, a compatible RISE-BM25 checkout with its runtime, `bwrap`, `rg`, a prepared index and a matching [JSONL manifest](examples/documents.jsonl). Use actual document IDs and paths under the prepared `corpus/`. RISE has 100 tool rounds and a forced final answer if exhausted. With an empty database, run the following sequence.
 
@@ -47,7 +51,7 @@ python3 -m ragcache --config configs/local.example.json put "When did Project At
   --answer "12 March 2025" --evidence atlas_launch --id atlas-launch
 ```
 
-Reuse an ID only to resume the same operation with unchanged settings. Compaction deletes entries. Use a writable copy with exclusive access. A new request needs a fresh ID. Optional `baseline.records` and `baseline.identity` enable [reference replay](ragcache/adapters/reference.py) for matching queries.
+Give each new request a fresh ID. Reuse an ID only to resume the same operation with unchanged settings. Compaction deletes entries. Use a writable copy with exclusive access.
 
 ## Query and maintenance rules
 
@@ -87,7 +91,7 @@ Keep one entry. Among scores within 1e−12 of the maximum, prefer a prior hit, 
 ## Metrics and evaluation
 
 - `metrics.end_to_end_tokens` — accepted request tokens, including embeddings and any reported fallback usage. Unknown totals return `null`.
-- `metrics.end_to_end_seconds` — elapsed runtime for a query or compaction, including retries. A replay measures local lookup time. Concurrent durations are never added together.
+- `metrics.end_to_end_seconds` — elapsed runtime for a query or compaction, including retries. Concurrent durations are never added together.
 - `stats.mean_pages` — mean pages read across the last 200 completed queries, including zero-page misses. This window is independent of usage events.
 
 The [judge prompt](prompts/judge.txt) is separate from serving. Replace the three input placeholders literally. Separate gold answers with ` | `. The expected JSON contains an integer score from 0 to 4 and a reason.
@@ -95,7 +99,7 @@ The [judge prompt](prompts/judge.txt) is separate from serving. Replace the thre
 ### Comparing with the paper
 
 - Keep the question order, model configuration, corpus, embeddings and cache snapshots fixed. Use `CacheConfig(page_size=30, max_pages=n)` for paging and `CacheConfig(page_size=k, max_pages=1)` for fixed Top-k. Compare `--mode node` and `--mode one-hop` on separate copies of the same initial cache.
-- The evaluation harness uses precomputed query vectors and read-only banks. It times ranking, selection, answer lookup and the accepted fallback path. Live CLI time also includes work such as embedding requests and retries. Replay requires the original fallback usage and timing receipts. Scoring is separate. An effective hit requires a cache answer scoring at least the minimum verified RISE score for that question, corpus and model.
+- The paper's separate evaluation harness uses precomputed query vectors and read-only caches. It times ranking, selection and answer lookup, and uses recorded RISE costs for misses. Live CLI time also includes embedding requests and retries. Scoring is separate. An effective hit requires a cache answer scoring at least the minimum verified RISE score for that question, corpus and model.
 - This repository provides the serving and maintenance code. Reconstructing figures also requires the experimental workloads, baseline adapters, frozen responses, scores and timing logs. Resolve any deferred answers in an evaluation copy before serving. The CLI rejects pending answers. The published 20-worker cost measurements used a separate benchmark harness. The public LNG scheduler uses 30 workers.
 
 ## Module guide
@@ -108,7 +112,7 @@ The [judge prompt](prompts/judge.txt) is separate from serving. Replace the thre
 | `vectors.py` | Read-only float32 views, optional float64 matrix search and exact scalar search. |
 | `service.py`, `agent.py` | Coordinate fallback and admission, validate page-local tool selections. |
 | `models.py`, `responses.py`, `prompts.py` | Embedding and model requests, Responses streaming, prompt templates. |
-| `adapters/__init__.py`, `adapters/rise.py`, `adapters/reference.py` | Backend adapters, live RISE tool loop and optional verified answer replay. |
+| `adapters/__init__.py`, `adapters/rise.py` | Run the RISE tool loop on a miss and validate the supporting documents. |
 | `usage.py`, `scoring.py` | Journal admissions, hits and purges, restore the recent window and rank representatives. |
 | `lng.py`, `compaction_planning.py`, `compaction.py` | Evidence graph, vector pruning and packing, parallel judgments and transactional deletion. |
 | `trace.py`, `demo.py` | Metrics, checkpoints and a self-contained offline walkthrough. |

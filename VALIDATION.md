@@ -9,9 +9,9 @@ python3 -m ragcache demo --directory /tmp/ragcache_demo_check
 
 Use a fresh demo directory and remove it after checking the output. The demo reports a RAG-backed cold query, a Cache hit with a verbatim answer and LNG v4 compaction from five entries to two. Its two duplicate groups exercise the packed response envelope.
 
-Run the suite again in a Python environment with NumPy to exercise the vectorized path. The same scalar threshold tests run on a standard-library installation. Coverage includes configurable paging, one-way question selection and page utility, empty and malformed responses, usage and query resume, the Hasse graph, independent retrieval and compaction thresholds, legacy unfiltered retrieval, scalar and vectorized pruning, pack validation, WAL recovery, and the RISE and reference adapters.
+Run the suite again in a Python environment with NumPy to exercise the vectorized path. The same scalar threshold tests run on a standard-library installation. Coverage includes configurable paging, one-way question selection and page utility, empty and malformed responses, usage and query resume, the Hasse graph, independent retrieval and compaction thresholds, legacy unfiltered retrieval, scalar and vectorized pruning, pack validation, WAL recovery and the RISE adapter.
 
-These checks use deterministic offline fixtures. To use a real model, supply your own gateway settings and, for RISE, a matching document manifest and index. See the [gateway protocol](README.md#model-gateway-protocol) and [adapter setup](README.md#rise-and-frozen-baselines).
+The configuration tests check that a miss calls the configured RISE backend, a later hit bypasses it and a local-only miss raises `CacheMiss`. They also check that obsolete settings fail before the store opens. These checks use offline fixtures. To use a real model, supply your own gateway settings and, for RISE, a matching document manifest and index. See the [gateway protocol](README.md#model-gateway-protocol) and [adapter setup](README.md#live-rise-fallback).
 
 The offline fixtures cover query-local short IDs across pages, hidden overflow candidates, read-only evaluation, legacy store protection, and the separate 200-use-event and 200-completed-query windows.
 

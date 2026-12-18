@@ -28,7 +28,11 @@ python3 -m unittest discover
 
 网关需返回完成状态、匹配的模型名、推理强度和 Token 用量。兼容 Chat Completions 的服务可显式指定模型、预期模型名、推理强度及路径。[本地配置](configs/local.example.json)提供用于手动预载的示例文档，未配置真实回源。
 
-## 回源与完整流程
+## RISE 实时回源与完整流程
+
+配置 `rise` 后，新查询在没有合格候选或模型看完末页仍未选中答案时调用 RISE。缓存命中时直接返回已存答案。未配置 `rise` 时，未命中会抛出 `CacheMiss`。模型输出格式错误时按重试规则处理。
+
+升级时请移除旧配置中的 `baseline` 段。若保留该字段，程序会在打开缓存前报错，避免意外发起真实请求。
 
 真实 RISE 需要 Linux、兼容的 RISE-BM25 仓库及其运行环境、`bwrap`、`rg`、已建索引和对应的 [JSONL 清单](examples/documents.jsonl)。填入真实文档 ID 和准备目录下的 `corpus/` 路径。默认最多 100 轮，耗尽后强制最终回答。以下演示从空库开始。
 
@@ -47,7 +51,7 @@ python3 -m ragcache --config configs/local.example.json put "When did Project At
   --answer "12 March 2025" --evidence atlas_launch --id atlas-launch
 ```
 
-相同 ID 只用于恢复同一配置下的同一操作。去重会删除条目，请独占可写副本。新访问必须使用新 ID。可选的 `baseline.records` 与 `baseline.identity` 支持对匹配的查询[回放已验证回答](ragcache/adapters/reference.py)。
+新请求使用新 ID。相同 ID 只用于恢复同一配置下的同一操作。去重会删除条目，请独占可写副本。
 
 ## 检索与维护规则
 
@@ -87,7 +91,7 @@ S  = F * (1 + 0.2 * U / ((H - 1) + 2))
 ## 指标与评分
 
 - `metrics.end_to_end_tokens` — 已接受请求的 Token，含向量请求和已报告的回源用量。总量未知时为 `null`。
-- `metrics.end_to_end_seconds` — 单次查询或去重的实际运行时间，含重试。回放只计本地读取耗时，并发请求耗时不会相加。
+- `metrics.end_to_end_seconds` — 单次查询或去重的实际运行时间，含重试。并发请求耗时不会相加。
 - `stats.mean_pages` — 最近 200 条已完成查询的实际平均探索页数，包含零页回源，与使用事件窗口独立。
 
 [评分提示词](prompts/judge.txt)独立于服务。按字面替换三个输入占位符，多个参考答案用 ` | ` 分隔。期望输出是含 0–4 整数分和理由的 JSON。
@@ -95,7 +99,7 @@ S  = F * (1 + 0.2 * U / ((H - 1) + 2))
 ### 与论文实验对照
 
 - 固定题序、模型参数、语料、向量和缓存快照。分页使用 `CacheConfig(page_size=30, max_pages=n)`，固定 Top-k 使用 `CacheConfig(page_size=k, max_pages=1)`。比较 `--mode node` 与 `--mode one-hop` 时，分别从同一初始库的独立副本开始。
-- 论文评测使用预编码的查询向量和只读缓存。计时涵盖排序、选答、取答案和有效回源。在线 CLI 的实际耗时还包含向量请求和重试等开销。回放需要使用原始回源的用量及计时回执，评分另计。有效命中要求实际复用缓存答案，且其得分达到同题、同语料、同模型下已验签 RISE 答案的最低分。
+- 论文使用独立评测程序、预编码的查询向量和只读缓存。评测程序统计排序、选答和取答案的耗时，未命中时计入已记录的 RISE 用量和耗时。在线 CLI 的实际耗时还包含向量请求和重试等开销。评分另计。有效命中要求实际复用缓存答案，且其得分达到同题、同语料、同模型下已验签 RISE 答案的最低分。
 - 本仓库提供在线服务与去重维护实现。复算图表还需要实验负载、基线适配器、冻结响应、评分和计时记录。若实验快照有延迟生成的答案，需先在评测副本补齐。在线服务会拒绝待补评的占位答案。论文的 20 并发成本复测使用独立实验程序，公开 LNG 调度器使用 30 个工作线程。
 
 ## 模块索引
@@ -108,7 +112,7 @@ S  = F * (1 + 0.2 * U / ((H - 1) + 2))
 | `vectors.py` | 管理 float32 只读视图，支持 float64 矩阵检索和标准库逐条精确检索。 |
 | `service.py`, `agent.py` | 协调回源、写入和复用，校验当页工具选择。 |
 | `models.py`, `responses.py`, `prompts.py` | 向量与模型请求、Responses 流式解析、提示词。 |
-| `adapters/__init__.py`, `adapters/rise.py`, `adapters/reference.py` | 后端接口、真实 RISE 工具循环、可选的验签历史答案回放。 |
+| `adapters/__init__.py`, `adapters/rise.py` | 未命中时运行 RISE 工具循环，校验答案所引用的证据文档。 |
 | `usage.py`, `scoring.py` | 记录准入、命中和删除，恢复近期窗口，评选代表。 |
 | `lng.py`, `compaction_planning.py`, `compaction.py` | 证据图、向量剪枝与打包、并行判定和事务删除。 |
 | `trace.py`, `demo.py` | 指标、断点与离线演示。 |

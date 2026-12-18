@@ -3,7 +3,6 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from ragcache.adapters.reference import ReferenceBackend
 from ragcache.service import CacheConfig, RAGCache
 from ragcache.store import CacheStore
 from ragcache.types import CacheEntry
