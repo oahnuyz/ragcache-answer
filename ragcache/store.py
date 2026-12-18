@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
-import heapq
 import json
-import math
 from pathlib import Path
 import sqlite3
 import struct
@@ -13,6 +11,7 @@ from typing import Iterable
 from .scoring import WINDOW_SIZE
 from .types import CacheEntry
 from .usage import UsageLedger
+from .vectors import VectorIndex
 
 
 K_WINDOW_QUERIES = 200
@@ -136,12 +135,13 @@ class CacheStore:
         self._bind("corpus_id", corpus_id)
         self.usage = UsageLedger(self.db, window_size=window or WINDOW_SIZE, read_only=self.read_only)
         self.entries: dict[str, CacheEntry] = {}
-        self.vectors: dict[str, tuple[float, ...]] = {}
+        self.vectors = VectorIndex()
+        self.vector_views = self.vectors.views
         for entry_id, record, packed in self.db.execute("SELECT id, record, vector FROM entries ORDER BY id"):
             data = json.loads(record)
             data["evidence"] = tuple(data["evidence"])
             self.entries[entry_id] = CacheEntry(**data)
-            self.vectors[entry_id] = struct.unpack("<" + "f" * (len(packed) // 4), packed)
+            self.vectors.attach(entry_id, packed)
 
     def close(self) -> None:
         if self._closed:
@@ -150,6 +150,7 @@ class CacheStore:
             if not self.query_only:
                 self.usage.checkpoint()
         finally:
+            self.vectors.clear_matrix()
             self.db.close()
             self._closed = True
 
@@ -232,7 +233,7 @@ class CacheStore:
             if (existing.question, existing.evidence) != (entry.question, entry.evidence):
                 raise ValueError("Cache ID was reused for a different question or evidence set")
             return False
-        if self.vectors and len(vector) != len(next(iter(self.vectors.values()))):
+        if self.vector_views and len(vector) != len(next(iter(self.vector_views.values()))):
             raise ValueError("Vector dimension differs from stored entries")
         packed = struct.pack("<" + "f" * len(vector), *vector)
         record = json.dumps(entry, default=_record_fields, ensure_ascii=False)
@@ -241,7 +242,7 @@ class CacheStore:
             change = self.usage._append("admission:" + entry.id, [entry.id], "admission", {"entry_id": entry.id})
             self._bump_revision()
         self.entries[entry.id] = entry
-        self.vectors[entry.id] = struct.unpack("<" + "f" * len(vector), packed)
+        self.vectors.attach(entry.id, packed)
         self.usage._publish(change)
         return True
 
@@ -268,19 +269,10 @@ class CacheStore:
         self.usage._publish(change)
         for entry_id in ids:
             self.entries.pop(entry_id)
-            self.vectors.pop(entry_id)
+            del self.vectors[entry_id]
 
     def search(self, vector: list[float], *, limit: int = 50,
                threshold: float | None = None) -> list[tuple[CacheEntry, float]]:
         """Exact cosine ranking of normalized vectors; stable ID tie-breaking."""
-        if self.vectors and len(vector) != len(next(iter(self.vectors.values()))):
-            raise ValueError("Query vector dimension differs from the cache")
-
-        def scores():
-            for entry_id, stored in self.vectors.items():
-                score = max(-1.0, min(1.0, math.fsum(a * b for a, b in zip(vector, stored))))
-                if threshold is None or score >= threshold:
-                    yield entry_id, score
-
-        best = heapq.nsmallest(limit, scores(), key=lambda item: (-item[1], item[0]))
-        return [(self.entries[entry_id], score) for entry_id, score in best]
+        best = self.vectors.search(vector, limit, threshold)
+        return [(self.entries[entry_id], max(-1.0, min(1.0, score))) for entry_id, score in best]

@@ -6,7 +6,7 @@ RAGCache reuses an answer when a cached question asks for the same information. 
 
 ## Offline walkthrough
 
-Run from the checkout root with Python 3.9 or newer. The core uses the standard library. NumPy is optional for vector comparisons. Pick a fresh demo directory.
+Run from the checkout root with Python 3.9 or newer. The core works with the standard library. Use an environment with NumPy for the paper's exact retrieval path. Pick a fresh demo directory.
 
 ```sh
 python3 -m ragcache demo --directory runs/demo
@@ -55,13 +55,21 @@ Reuse an ID only to resume the same operation with unchanged settings. Compactio
 2. Return the stored answer verbatim. A first-page hit refreshes the selected entry. A deeper hit also inserts the new wording with inherited evidence. A normal miss stores the RAG answer and its evidence.
 3. LNG compares candidates within a shared evidence node and across direct graph neighbors. Cosine prunes comparisons. The model confirms equivalence before deletion. [Planning and recovery](docs/lng_compaction.md).
 
+### Vector storage and retrieval
+
+SQLite stores little-endian float32 vectors. Opening a store or inserting an entry gives it a read-only view of those bytes. The storage schema and vector precision stay unchanged. Use `store.vector_views[key]` for a view or `store.vectors[key]` for a tuple materialized on demand.
+
+With NumPy, the first search builds an ID-sorted float64 matrix. A query uses the matrix–vector product, the inclusive threshold and a stable descending sort. The default 121st candidate only detects overflow. New admissions are searched in a second block and merged by score and ID. A deletion or 256 new admissions invalidate the matrix. Without NumPy, search uses `math.fsum`. Last-bit differences are possible across arithmetic backends.
+
+For repeated read-only queries, keep the store open. Call `store.vectors.prepare()` before timing if the matrix should already be resident. At 2,048 dimensions the stored vector occupies 8 KiB and the optional matrix adds 16 KiB per row, excluding metadata. Measure both the loaded cache and the search-ready cache. LNG reads the float32 views directly without requiring the retrieval matrix.
+
 ### Cache writes and recovery (V2)
 
 - **Insert.** SQLite commits the entry, vector, initial usage count and admission receipt together. LNG uses a document index to find candidate subsets and supersets, then checks exact containment.
 - **Hit.** One transaction records the request ID, count increment and reciprocal hit page. After commit, an in-memory queue and frequency table track the last 200 entry uses. A repeated request with the same receipt counts once.
 - **Recover.** The store checkpoints the window every 1,000 journal records and on clean close. Reopening replays the tail, including deletions. A missing or corrupt checkpoint triggers replay from the start. Deleting an entry clears its window slots without restoring older uses.
 
-Use one writer per database and close the store when done. New databases use SQLite schema 3. Older caches are available for inspection with `read_only=True`. To resume writes, build a fresh database from the original ordered events and their hit pages. Keep the old file intact.
+Use one writer per database and close the store when done. New databases use SQLite schema 3. Older caches are available for inspection with `read_only=True`. To resume writes, build a fresh database from the original ordered events and their hit pages. Keep the old file intact. Recovery checks the source fingerprint. Finish in-flight work on the original revision or start a new run with fresh IDs after upgrading.
 
 ### Which entry survives
 
@@ -84,13 +92,20 @@ Keep one entry. Among scores within 1e−12 of the maximum, prefer a prior hit, 
 
 The [judge prompt](prompts/judge.txt) is separate from serving. Replace the three input placeholders literally. Separate gold answers with ` | `. The expected JSON contains an integer score from 0 to 4 and a reason.
 
+### Comparing with the paper
+
+- Keep the question order, model configuration, corpus, embeddings and cache snapshots fixed. Use `CacheConfig(page_size=30, max_pages=n)` for paging and `CacheConfig(page_size=k, max_pages=1)` for fixed Top-k. Compare `--mode node` and `--mode one-hop` on separate copies of the same initial cache.
+- The evaluation harness uses precomputed query vectors and read-only banks. It times ranking, selection, answer lookup and the accepted fallback path. Live CLI time also includes work such as embedding requests and retries. Replay requires the original fallback usage and timing receipts. Scoring is separate. An effective hit requires a cache answer scoring at least the minimum verified RISE score for that question, corpus and model.
+- This repository provides the serving and maintenance code. Reconstructing figures also requires the experimental workloads, baseline adapters, frozen responses, scores and timing logs. Resolve any deferred answers in an evaluation copy before serving. The CLI rejects pending answers. The published 20-worker cost measurements used a separate benchmark harness. The public LNG scheduler uses 30 workers.
+
 ## Module guide
 
 | [`ragcache/`](ragcache/) | Role |
 |---|---|
 | `__init__.py`, `types.py` | Public API, entries, documents, answers and query results. |
 | `__main__.py`, `cli.py`, `configuration.py` | CLI entry, commands, config validation and component wiring. |
-| `documents.py`, `store.py` | Read documents, bind corpus and embedding identity, store entries in SQLite and rank candidates. |
+| `documents.py`, `store.py` | Read documents, bind corpus and embedding identity, and persist entries in SQLite. |
+| `vectors.py` | Read-only float32 views, optional float64 matrix search and exact scalar search. |
 | `service.py`, `agent.py` | Coordinate fallback and admission, validate page-local tool selections. |
 | `models.py`, `responses.py`, `prompts.py` | Embedding and model requests, Responses streaming, prompt templates. |
 | `adapters/__init__.py`, `adapters/rise.py`, `adapters/reference.py` | Backend adapters, live RISE tool loop and optional verified answer replay. |

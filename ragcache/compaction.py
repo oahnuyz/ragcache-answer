@@ -242,7 +242,7 @@ def _is_format_error(exc):
 class _Run:
     def __init__(self, store, graph, client, trace, configuration, state):
         self.store, self.graph, self.client, self.trace = store, graph, client, trace
-        self.similarity = VectorSimilarity(store.vectors, threshold=configuration.get('embedding_threshold', THRESHOLD))
+        self.similarity = VectorSimilarity(store.vector_views, threshold=configuration.get('embedding_threshold', THRESHOLD))
         self.children = getattr(trace, '_compact_v4_children', {})
         trace._compact_v4_children = self.children
         if state is None:
@@ -271,7 +271,7 @@ class _Run:
 
     def identity(self):
         vectors = hashlib.sha256()
-        for _, vector in sorted(self.store.vectors.items()):
+        for _, vector in sorted(self.store.vector_views.items()):
             vectors.update(struct.pack(f'<{len(vector)}f', *vector))
         return _fingerprint({'revision': self.store.revision, 'vectors': vectors.hexdigest(),
                              'entries': [asdict(v) for _, v in sorted(self.store.entries.items())]})
