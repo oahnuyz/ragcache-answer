@@ -1,4 +1,4 @@
-"""LNG v4: vector-pruned, bounded requests with snapshot-isolated edge settlement."""
+"""LNG v4: fixed node representatives for one-hop comparisons and final group retention."""
 
 from __future__ import annotations
 
@@ -86,7 +86,6 @@ class _ReadyQueue:
         self.ready, self.versions = set(), Counter()
         self.heaps, self.delayed = {False: [], True: []}, []
         self.finished = {key for key, task in self.tasks.items() if task['status'] in TERMINAL}
-        self.edge_readers = defaultdict(set)
         for key in self.tasks:
             self.register(key)
         for key in self.tasks:
@@ -98,9 +97,6 @@ class _ReadyQueue:
         self.remaining[key] = len(deps)
         for dep in deps:
             self.successors[dep].append(key)
-        if task['kind'] == 'edge_plan':
-            for node in task['nodes']:
-                self.edge_readers[node].add(key)
 
     def enqueue(self, key):
         task = self.tasks[key]
@@ -136,18 +132,14 @@ class _ReadyQueue:
             heapq.heappush(self.delayed, (task['not_before'], key, version))
             return
         snapshot = task.get('snapshot')
-        size = len(snapshot['mapping']) if snapshot else sum(
-            sum(entry in self.run.active for entry in part) for part in task['parts'])
+        if snapshot:
+            size = len(snapshot['mapping'])
+        elif task['kind'] == 'edge_plan':
+            # Both endpoint barriers have closed. Their local classes are stable.
+            size = sum(len({self.run.classes.root(i) for i in part}) for part in task['parts'])
+        else:
+            size = sum(map(len, task['parts']))
         heapq.heappush(self.heaps[task['kind'] in CROSS], (-min(REQUEST_LIMIT, size), key, version))
-
-    def invalidate(self, nodes):
-        keys = set().union(*(self.edge_readers[node] for node in nodes))
-        for key in sorted(keys & self.ready):
-            self.refresh(key)
-        for cross, heap in self.heaps.items():
-            if len(heap) > 2 * len(self.ready) + 64:
-                self.heaps[cross] = [item for item in heap if self.valid(item[1:])]
-                heapq.heapify(self.heaps[cross])
 
     def valid(self, item):
         key, version = item
@@ -262,11 +254,6 @@ class _Run:
         self.tasks, self.requests, self.owner = state['tasks'], state['requests'], state['owners']
         self.classes = _UnionFind(state['classes'])
         self.active, self.deleted = set(state['active']), set(state['deleted'])
-        self.dirty = {root for root, group in self.classes.members.items() if len(group & self.active) > KEEP_COUNT}
-        self.leases, self.pending = Counter(), {}
-        self.completed_nodes = set()
-        for key, task in self.tasks.items():
-            self.index_task(key, task, 1)
         self.restore()
 
     def identity(self):
@@ -306,23 +293,6 @@ class _Run:
                     tasks[key].update(status='skipped', skip_reason='evidence_count_delta_not_one')
         return tasks
 
-    def index_task(self, key, task, sign):
-        if task['status'] not in TERMINAL and 'snapshot' in task:
-            for node in task['snapshot']['lease_nodes']:
-                self.leases[node] += sign
-                if not self.leases[node]:
-                    del self.leases[node]
-        if task.get('pending_unions'):
-            if sign == 1:
-                self.pending[key] = task['pending_unions']
-            else:
-                del self.pending[key]
-        if task['kind'] == 'barrier' and task['status'] in TERMINAL:
-            if sign == 1:
-                self.completed_nodes.add(task['nodes'][0])
-            else:
-                self.completed_nodes.remove(task['nodes'][0])
-
     def save(self):
         self.state.update(active=sorted(self.active), deleted=sorted(self.deleted),
                           classes=sorted(sorted(group) for group in self.classes.members.values()))
@@ -345,15 +315,11 @@ class _Run:
     def apply(self, event):
         for key, task in event['new_tasks'].items():
             self.tasks[key] = dict(task)
-            self.index_task(key, self.tasks[key], 1)
         for key, patch in event['tasks'].items():
-            task = self.tasks[key]
-            self.index_task(key, task, -1)
-            task.update(patch)
-            self.index_task(key, task, 1)
+            self.tasks[key].update(patch)
         self.requests.update(event['requests'])
         for group in event['unions']:
-            self.dirty.add(self.classes.join(group))
+            self.classes.join(group)
         self.active.difference_update(event['deleted'])
         self.deleted.update(event['deleted'])
         self.state['journal_sequence'] = event['sequence']
@@ -371,7 +337,11 @@ class _Run:
         return rank_group(members, self.state['usage'], window_size=WINDOW_SIZE, keep=KEEP_COUNT)
 
     def proxies(self, parts):
-        """Choose the highest-ranked active member in each represented partition."""
+        """Choose one proxy per local class in each partition.
+
+        Edge results are staged until all comparisons finish. An endpoint's
+        classes and frozen usage therefore give the same proxies on every edge.
+        """
         priority = {}
         representatives = []
         for part in parts:
@@ -394,7 +364,10 @@ class _Run:
             for proxy in part:
                 i = len(rows) + 1
                 rows.append({'id': i, 'question': self.store.entries[proxy].question})
-                members = sorted(self.classes.members[self.classes.root(proxy)] & self.active)
+                # A cross-node result links two existing local classes by proxy.
+                # Their full membership stays in the union-find until final ranking.
+                members = ([proxy] if task['kind'] == 'edge' else
+                           sorted(self.classes.members[self.classes.root(proxy)] & self.active))
                 mapping[str(i)] = {'proxy': proxy, 'members': members}
                 partitions[str(i)] = [partition]
         if not 2 <= len(rows) <= REQUEST_LIMIT:
@@ -431,84 +404,42 @@ class _Run:
             self.update(tasks={key: {'status': 'skipped', 'skip_reason': why}})
             self.trace.emit('compact_task_skipped', task=key, reason=why)
             queue.finish(key)
-            queue.invalidate(self.settle())
             return
-        # Freeze sibling inputs together. Pending siblings lease their endpoints
-        # until the full split comparison has finished, just like in-flight work.
+        # Freeze sibling inputs together before dispatching the split comparison.
         self.update(new_tasks=children, tasks={key: {'status': 'waiting_children', 'matrix_components': oversized,
                                                      'dependencies': task['dependencies'] + list(children)}})
         queue.expand(key, children)
 
-    def projected(self):
-        """Project only committed roots connected by staged edge results."""
-        task_groups = {
-            key: [[self.classes.root(entry) for entry in group] for group in groups]
-            for key, groups in self.pending.items()
-        }
-        involved = {root for groups in task_groups.values() for group in groups for root in group}
-        projection = _UnionFind(([root] for root in sorted(involved)))
-        for groups in task_groups.values():
-            for group in groups:
-                projection.join(group)
-        components = {
-            root: set().union(*(self.classes.members[member] for member in members))
-            for root, members in projection.members.items()
-        }
-        response_components = {
-            key: {projection.root(root) for group in groups for root in group}
-            for key, groups in task_groups.items()
-        }
-        return involved, components, response_components
+    def finalize(self):
+        """Apply all staged edges, then select once from each full class."""
+        if any(task['status'] not in TERMINAL for task in self.tasks.values()):
+            raise RuntimeError('Unfinished compaction work prevents final retention')
+        pending = {key: task['pending_unions'] for key, task in self.tasks.items()
+                   if task.get('pending_unions')}
+        if pending:
+            # Persist the unions and their consumption as one journal transition.
+            patches = {key: {'pending_unions': [], 'result_applied': True} for key in pending}
+            unions = [group for groups in pending.values() for group in groups]
+            self.update(tasks=patches, unions=unions)
+            self.trace.emit('compact_results_applied', tasks=sorted(pending), unions=pending)
 
-    def blocked(self, members):
-        nodes = {self.owner[i] for i in members if i in self.active}
-        return not nodes <= self.completed_nodes or any(self.leases[n] for n in nodes)
-
-    def settle(self):
-        if not self.pending and not self.dirty:
-            return set()
-        involved, projected, responses = self.projected()
-        dirty = {self.classes.root(root) for root in self.dirty}
-        separate = {root: self.classes.members[root] for root in sorted(dirty - involved)}
-        blocked = {root for root, members in projected.items() if self.blocked(members)}
-        readers = defaultdict(set)
-        for key, roots in responses.items():
-            for root in roots:
-                readers[root].add(key)
-        # One edge response remains staged as a whole. Blocking one group also
-        # blocks its other groups, then every connected response.
-        waiting, visited = list(blocked), set()
-        while waiting:
-            for key in readers[waiting.pop()] - visited:
-                visited.add(key)
-                added = responses[key] - blocked
-                blocked.update(added)
-                waiting.extend(added)
-        safe = [group for root, group in projected.items() if root not in blocked]
-        safe.extend(group for group in separate.values() if not self.blocked(group))
-        applied = {key: self.pending[key] for key, roots in responses.items() if not roots & blocked}
-        patches = {key: {'pending_unions': [], 'result_applied': True} for key in applied}
-        affected, deleted, audits = set(), set(), []
-        for group in safe:
-            affected.update(self.owner[i] for i in group)
-            members = group & self.active
-            if len(members) > KEEP_COUNT:
-                ranking = self.rank(members)
-                drop = sorted(members - set(ranking['retained']))
-                deleted.update(drop)
-                audits.append({'ranking': ranking, 'deleted': drop})
-        if patches or deleted:
-            self.update(tasks=patches, unions=[g for groups in applied.values() for g in groups],
-                        deleted=sorted(deleted))
-            if patches:
-                self.trace.emit('compact_results_applied', tasks=sorted(patches), unions=applied)
-            for audit in audits:
-                self.trace.emit('compact_logical_delete', **audit)
-        # Dirty roots are derived state. After recovery, all still-live duplicate
-        # classes are marked dirty again before the next settlement.
-        self.dirty = {self.classes.root(root) for root in self.dirty}
-        self.dirty.difference_update(self.classes.root(next(iter(group))) for group in safe)
-        return affected
+        # A restart may already have journaled the complete deletion set.
+        if not self.deleted:
+            deleted = set()
+            audits = []
+            for group in self.classes.members.values():
+                if len(group) > KEEP_COUNT:
+                    ranking = self.rank(group)
+                    drop = sorted(group - set(ranking['retained']))
+                    deleted.update(drop)
+                    audits.append({'ranking': ranking, 'deleted': drop})
+            if deleted:
+                self.update(deleted=sorted(deleted))
+                for audit in audits:
+                    self.trace.emit('compact_logical_delete', **audit)
+        if any(len(group & self.active) != min(KEEP_COUNT, len(group))
+               for group in self.classes.members.values()):
+            raise RuntimeError('Incomplete final retention prevents physical commit')
 
     def make_request(self, keys, snaps):
         if sum(len(snap['mapping']) for snap in snaps) > REQUEST_LIMIT:
@@ -684,7 +615,6 @@ class _Run:
         try:
             self.recover(retry_failed)
             queue = _ReadyQueue(self)
-            queue.invalidate(self.settle())
             with ThreadPoolExecutor(max_workers=WORKERS) as pool:
                 while True:
                     while not stopped and len(futures) < WORKERS:
@@ -718,13 +648,12 @@ class _Run:
                             self.accept_request(request, groups)
                             for key in keys:
                                 queue.finish(key)
-                    queue.invalidate(self.settle())
+            if not stopped:
+                self.finalize()
         finally:
             self.save()
         if stopped:
             raise CompactionFailed('Compaction stopped with preserved snapshots; no physical deletion committed')
-        if self.pending or self.dirty or any(task['status'] not in TERMINAL for task in self.tasks.values()):
-            raise RuntimeError('Unsettled compaction work prevents physical commit')
         if self.identity() != self.state['identity'] or self.store.usage.revision != self.state['usage']['revision']:
             raise ValueError('Cache or usage changed during compaction')
         self.store.delete_many(self.deleted, expected_revision=self.state['revision'],
@@ -758,6 +687,7 @@ def compact(store, graph, client, *, expand=True, workers=WORKERS, trace=None, r
         raise ValueError(f'LNG v4 requires exactly {WORKERS} workers')
     trace = trace or Trace()
     configuration = {'algorithm': 'lng_v4', 'expand': expand, 'workers': workers,
+                     'retention': 'final_full_group',
                      'embedding_threshold': compaction_similarity_threshold, 'request_limit': REQUEST_LIMIT,
                      'keep': KEEP_COUNT, 'window_size': WINDOW_SIZE, 'prompt_sha256': hashlib.sha256(COMPACT_SYSTEM.encode()).hexdigest(),
                      'model': asdict(client.config), 'implementation': implementation_signature()}

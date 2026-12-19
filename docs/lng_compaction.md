@@ -4,13 +4,13 @@ LNG v4 compares question texts in a graph of evidence sets. SQLite records the e
 
 ## Comparison planning
 
-- **Within a node.** Build connected components from vector pairs with cosine at least `compaction_similarity_threshold` (default 0.30, formerly 0.35). A component only defines which pairs are worth comparing. It does not establish semantic equivalence. Isolated entries require no model request. Split a component over 25 entries into balanced chunks, compare inside each, then plan any comparisons across chunks using their surviving local representatives.
+- **Within a node.** Build connected components from vector pairs with cosine at least `compaction_similarity_threshold` (default 0.30, formerly 0.35). A component only defines which pairs are worth comparing. It does not establish semantic equivalence. Isolated entries require no model request. Split a component over 25 entries into balanced chunks, compare inside each, then plan any comparisons across chunks using their temporary representatives.
 - **Across partitions.** A cross-node edge waits for both node barriers. A cross-chunk merge waits for all its chunk tasks. Filter cross-partition representative pairs at the same cosine threshold and build connected components of the resulting graph. For two partitions this is a bipartite graph. For an oversized component, split each partition into balanced blocks of at most 12. The matrix fallback includes only pairs of blocks that contain a qualifying cross-partition pair.
 - **Vector arithmetic.** `VectorSimilarity` uses stored normalized vectors. With NumPy, it computes float64 tiled dot products and checks scores near the boundary again with `math.fsum`, using a margin of `8 * eps * dimension`. Without NumPy, `math.fsum` implements the inclusive test for every candidate pair.
 
 ## Packing and response validation
 
-The scheduler maintains two ready pools, one for flat node or chunk tasks and one for partitioned edge or merge tasks. A packed request never mixes the two pools. It contains at most 25 questions across all subtasks and combines only snapshots with disjoint `lease_nodes`. Snapshots use request-local integer question IDs and include the maps needed to expand a representative to the currently active members it stands for.
+The scheduler maintains two ready pools, one for flat node or chunk tasks and one for partitioned edge or merge tasks. A packed request never mixes the two pools. It contains at most 25 questions across all subtasks and combines only snapshots with disjoint `lease_nodes`. Snapshots map request-local integer IDs back to cache entries. For cross-node comparisons, each proxy identifies a complete local class in the union-find.
 
 P2 compares the active requests. The same core answer must fully resolve each question in a group. Differences in detail are acceptable when shared context establishes the detail. Keep separate questions whose targets, conditions, directions, independent subquestions or required outputs change the answer.
 
@@ -24,7 +24,11 @@ A single task uses its corresponding prompt and expects an object such as `{"equ
 
 The program validates the entire envelope before applying any subtask result. It rejects foreign or repeated IDs, malformed groups and groups that fail a cross-partition requirement. A format failure retries the identical packed payload once. If the second attempt also fails validation, the scheduler falls back to solo subtasks using their frozen inputs.
 
-Split siblings lease their endpoint nodes until settlement. Accepted edge results enter `pending_unions`. `settle()` applies connected results only when the nodes and dependent leases permit their combined application. Incremental union-find maintains settled classes. Retention uses the frozen usage ledger and the [group-local rank formula](../README.md#which-entry-survives). One entry survives each confirmed group.
+## One-hop expansion and final retention
+
+Once a node finishes its internal comparisons, each of its local classes has a fixed temporary representative. The frozen usage ledger and the [group-local rank formula](../README.md#which-entry-survives) determine that choice. Every incident edge uses the same representative. Edge results stay in `pending_unions` while other comparisons run. On a path A–B–C, matching A with B leaves the B representative available for B–C, even if A scored higher.
+
+After all tasks finish, `finalize()` joins the accepted edges in one journal transition. It then scores every original member within its final class and records one deletion set. Group membership affects score normalization, so a member that did not represent its node can still survive. The database applies the deletions in one transaction.
 
 ## State and recovery
 
@@ -35,7 +39,7 @@ Split siblings lease their endpoint nodes until settlement. Accepted edge result
 | `tasks/<request-hash>/` | Per-request model payloads, decisions and accepted receipts bound to the frozen request fingerprint. |
 | SQLite `compaction_commits` | Commit receipt for physical deletion. Recovery after commit repairs the in-memory graph without issuing another model request. |
 
-Use the same `--run-id`, trace directory, database copy, option values and code revision to resume. The scheduler replays accepted receipts and can recover a compatible logged response that arrived before the receipt was written. If a task exhausts its retry budget, compaction keeps the checkpoints and the database transaction for deletion is withheld. Use `--retry-failed` to open a new retry window after resolving the failure. Compaction validates the database revision and usage snapshot before committing deletions.
+Use the same `--run-id`, trace directory, database copy, option values and code revision to resume. The checkpoint records `retention=final_full_group`. Older checkpoints require the original code revision. The scheduler replays accepted receipts and can recover a compatible logged response that arrived before the receipt was written. If a task exhausts its retry budget, compaction keeps the checkpoints and the database transaction for deletion is withheld. Use `--retry-failed` to open a new retry window after resolving the failure. Compaction validates the database revision and usage snapshot before committing deletions.
 
 The runtime uses 30 workers, a 25-question request limit, a 200-event recent-use window and one retained entry per confirmed group.
 

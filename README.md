@@ -57,7 +57,7 @@ Give each new request a fresh ID. Reuse an ID only to resume the same operation 
 
 1. Embed the question and rank by cosine. A hidden extra candidate detects truncation. Each request shows only the current page of questions with query-local ranks. The model calls `select_question` once. An empty ID advances or triggers RAG on the final page. Invalid output is retried.
 2. Return the stored answer verbatim. A first-page hit refreshes the selected entry. A deeper hit also inserts the new wording with inherited evidence. A normal miss stores the RAG answer and its evidence.
-3. LNG compares candidates within a shared evidence node and across direct graph neighbors. Cosine prunes comparisons. The model confirms equivalence before deletion. [Planning and recovery](docs/lng_compaction.md).
+3. LNG groups equivalent questions within each evidence node. Each local group sends the same temporary representative to every eligible one-hop comparison. Cosine pruning limits the candidate pairs. Once all comparisons finish, LNG joins the confirmed groups and selects one survivor from all original members of each final group. See [planning and recovery](docs/lng_compaction.md).
 
 ### Vector storage and retrieval
 
@@ -86,7 +86,7 @@ F  = (1 - w) * p + w * q
 S  = F * (1 + 0.2 * U / ((H - 1) + 2))
 ```
 
-Keep one entry. Among scores within 1e−12 of the maximum, prefer a prior hit, larger mean reciprocal hit page, more recent events, then the lexicographically smallest stable ID.
+Use this rule for both temporary representatives and final retention. Recompute the scores over the entire final group, so a member that never served as a representative can still win. Among scores within 1e−12 of the maximum, prefer a prior hit, larger mean reciprocal hit page, more recent events, then the lexicographically smallest stable ID.
 
 ## Metrics and evaluation
 

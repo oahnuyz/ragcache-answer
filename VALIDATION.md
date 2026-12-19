@@ -15,6 +15,8 @@ The configuration tests check that a miss calls the configured RISE backend, a l
 
 The offline fixtures cover query-local short IDs across pages, hidden overflow candidates, read-only evaluation, legacy store protection, and the separate 200-use-event and 200-completed-query windows.
 
+Compaction tests force two incident edges to run sequentially and check that both see the same temporary representative. They also verify that a different original member can win after final group scoring and that recovery after joining edges reuses all accepted decisions.
+
 The V2 storage tests also interrupt a child process between commit and publication of the in-memory window. They check replay across a purge, checkpoint checksum failure, deduplication of retried hits, transaction rollback, stale writers, and read-only access to previous database layouts.
 
 The vector tests check byte-for-byte float32 storage, immutable views, tuple compatibility, float64 scoring, stable ID order and the hidden candidate beyond the page cap. They exercise successful and failed deletion, incremental admission, matrix rebuild and scalar fallback. For a production comparison, use identical sealed databases and queries, and compare the ordered IDs, overflow flags and request payloads. Measure loaded and search-ready memory in fresh processes. Keep the cost of warming the retrieval matrix separate from per-query latency.

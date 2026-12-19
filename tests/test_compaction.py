@@ -324,6 +324,74 @@ class CompactionV4Tests(unittest.TestCase):
         self.assertEqual(len(deletes), 1)
         self.assertEqual(deletes[0]['ranking']['members'], ['a', 'b', 'c'])
 
+    def test_serial_edges_use_the_same_node_proxy_after_a_neighbor_matches(self):
+        self.add('a', ['a'])
+        self.add('z0', ['a', 'b'])
+        self.add('z1', ['a', 'b'])
+        self.add('c', ['a', 'b', 'c'])
+        transport = ScriptedTransport(handler=lambda p: reply(p, synonymous=True))
+        # Force the second edge to materialize after the first has returned.
+        # Either first edge would previously have eliminated the middle proxy.
+        with patch.object(compaction, 'WORKERS', 1):
+            result = self.compact(transport, workers=1)
+        self.assertEqual(result.after, 1)
+        seen = [{q['question'] for q in input_data(p)['questions']} for p in transport.chats]
+        self.assertEqual(seen[0], {'z0', 'z1'})
+        self.assertCountEqual(seen[1:], [{'a', 'z0'}, {'z0', 'c'}])
+        state = self.trace.load('compact_state')
+        self.assertEqual(state['classes'], [['a', 'c', 'z0', 'z1']])
+        self.assertEqual(state['active'], ['a'])
+        self.assertEqual(state['configuration']['retention'], 'final_full_group')
+        accepts = [i for i, e in enumerate(self.trace.events) if e['event'] == 'compact_task_accepted']
+        deletes = [i for i, e in enumerate(self.trace.events) if e['event'] == 'compact_logical_delete']
+        self.assertEqual(len(deletes), 1)
+        self.assertGreater(deletes[0], max(accepts))
+
+    def test_final_ranking_can_keep_a_non_proxy(self):
+        self.add('a', ['node'])
+        self.add('c', ['node', 'other'])
+        for i in range(197):
+            self.add(f'filler{i}', [f'unrelated{i}'])
+        self.add('b', ['node'])
+        self.store.usage.record_helpful('first', ['a'], 1)
+        self.store.usage.record_helpful('second', ['b'], 1)
+        # Locally a wins. Adding c redistributes older usage so b wins globally.
+        transport = ScriptedTransport(handler=lambda p: reply(p, synonymous=True))
+        result = self.compact(transport)
+        self.assertEqual(result.deleted_ids, ['a', 'c'])
+        self.assertIn('b', self.store.entries)
+        self.assertEqual(len(transport.chats), 2)
+        edge = input_data(transport.chats[1])
+        self.assertEqual({q['question'] for q in edge['questions']}, {'a', 'c'})
+        audit, = [e for e in self.trace.events if e['event'] == 'compact_logical_delete']
+        self.assertEqual(audit['ranking']['members'], ['a', 'b', 'c'])
+        self.assertEqual(audit['ranking']['retained'], ['b'])
+
+    def test_resume_after_edge_union_before_final_ranking(self):
+        self.add('a', ['a'])
+        self.add('b', ['a', 'b'])
+        self.add('c', ['a', 'b', 'c'])
+        original = self.trace.emit
+
+        def interrupt(event, **fields):
+            original(event, **fields)
+            if event == 'compact_results_applied':
+                raise KeyboardInterrupt('edge unions journaled')
+
+        with patch.object(self.trace, 'emit', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.compact(ScriptedTransport(handler=lambda p: reply(p, synonymous=True)))
+        saved = self.trace.load('compact_state')
+        self.assertEqual(saved['classes'], [['a', 'b', 'c']])
+        self.assertEqual(saved['active'], ['a', 'b', 'c'])
+        self.assertEqual(saved['deleted'], [])
+        self.trace = Trace(self.root / 'trace')
+        resumed = ScriptedTransport()
+        result = self.compact(resumed)
+        self.assertFalse(resumed.requests)
+        self.assertEqual(result.deleted_ids, ['b', 'c'])
+        self.assertEqual(list(self.store.entries), ['a'])
+        self.assertEqual(sum(e['event'] == 'compact_results_applied' for e in self.trace.events), 1)
+
     def test_split_edge_uses_all_siblings_before_pruning(self):
         self.series('a', 13, ['a'])
         self.series('b', 13, ['a', 'b'])
